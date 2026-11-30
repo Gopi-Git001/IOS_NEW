@@ -1,5 +1,5 @@
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, Easing, Image, PixelRatio, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CharacterView, type Mood, moodForVerdict } from '../components/Character';
@@ -12,12 +12,14 @@ import { SmallMascot, useSmallMascotClearance } from '../components/SmallMascot'
 import { ResultSheet, VerdictContent } from '../components/VerdictPanel';
 import { colors, fonts, mint } from '../theme';
 import { MintSlab, useCrystalReducedMotion, useReducedMotionSetting } from '../components/CrystalVerdict';
-import { earliestEnd, type EndingPlan, nextStatusAt, outcomeOf, planEnding, readingStatus, sheetAt, statusLines } from '../lib/readingTimeline';
+import { nextStatusAt, outcomeOf, type Outcome, readingStatus, statusLines } from '../lib/readingTimeline';
 import type { ScanResult } from '../types';
 
 const CUBE = 130;
 /** After the sheet starts to rise, the reading mascot stays until the sheet has covered him. */
 const MASCOT_LINGER_MS = 450;
+/** If the mascot never reports back (it always does), the answer shows anyway this long after it arrived. */
+const HANDOFF_FALLBACK_MS = 12_000;
 /** If the photo hasn't drawn by then, show the reading screen anyway (the camera closes under it). */
 const PHOTO_WAIT_MS = 1500;
 const PERCH = 22; // how far the cube's feet sink below the sheet's top edge
@@ -53,13 +55,14 @@ type Props = {
 
 /**
  * Mounted at the shutter tap, so the mascot (ReadingMascot) starts searching at once, over the live camera while the
- * photo is taken. Then the captured photo is frozen full screen and a light band sweeps it. When the answer comes he
- * has his "Aha!" (a verdict) or lowers the glass (No verdict or any error), then the result sheet rises.
+ * photo is taken. Then the captured photo is frozen full screen and a light band sweeps it. He plays the reference video
+ * through (lifts the glass, walks, stops and peers); the answer picks the end: the "Aha!" (a verdict) or he rests
+ * there, puzzled (No verdict or any error). The result sheet rises once he is still.
  */
 export function ResultScreen({ photoUri, startedAt, onPhotoShown, state: incoming, onScanAnother, onOpenSheet, gentle, tagline }: Props) {
   const insets = useSafeAreaInsets();
   const reduced = useReducedMotionSetting();
-  const { state, ending, mascotOn } = useReadingHandoff(incoming, reduced === true, startedAt);
+  const { state, outcome, endingShown, mascotOn, onEndingShown, onDone } = useReadingHandoff(incoming);
   const [photoShown, setPhotoShown] = useState(false);
   const showPhoto = () => setPhotoShown(true);
   const onShown = useRef(onPhotoShown);
@@ -88,7 +91,7 @@ export function ResultScreen({ photoUri, startedAt, onPhotoShown, state: incomin
 
   const action = { label: state.status === 'done' ? 'Scan another' : 'Try again', onPress: onScanAnother };
   const reading = state.status === 'reading';
-  const fade = useFadeOut(reading && ending === null, reduced === true);
+  const fade = useFadeOut(reading && !endingShown, reduced === true);
 
   return (
     <View style={styles.fill}>
@@ -125,7 +128,9 @@ export function ResultScreen({ photoUri, startedAt, onPhotoShown, state: incomin
       {mascotOn && (
         <ReadingMascot
           height={readingMascotHeight(window.width)}
-          ending={ending}
+          outcome={outcome}
+          onEndingShown={onEndingShown}
+          onDone={onDone}
           bottom={insets.bottom + 40}
           left={4}
         />
@@ -209,47 +214,48 @@ function HopCube({ mood, bottom, right }: { mood: Mood; bottom: number; right: n
 }
 
 /**
- * Holds the reading screen a moment after the answer arrives, so the mascot can react before the sheet rises:
- * `ending` is how he leaves (planEnding: never before 0.6 s on screen, after finishing his walk step), and `state`
- * turns to the answer once the Aha has played (or the glass is part way down on an error). Later updates (the lists
- * arriving) pass straight through.
- * Reduce Motion: the answer shows at once, as before.
+ * Holds the reading screen after the answer arrives until the mascot has finished his story and come to rest (the
+ * Aha played, or resting puzzled on "No verdict"): ReadingMascot times it off its own clock and calls onDone, so the
+ * sheet never covers him mid-motion. `outcome` tells him how to end; later updates (the lists arriving) pass straight
+ * through. Reduce Motion: he calls back at once, so the answer shows at once, as before.
  */
-function useReadingHandoff(incoming: ScanState, reduced: boolean, startedAt: number) {
+function useReadingHandoff(incoming: ScanState) {
   const [state, setState] = useState<ScanState>(incoming);
-  const [ending, setEnding] = useState<EndingPlan | null>(null);
+  const [outcome, setOutcome] = useState<Outcome>('pending');
+  const [endingShown, setEndingShown] = useState(false);
   const [mascotOn, setMascotOn] = useState(incoming.status === 'reading');
+  const latest = useRef(incoming);
+  latest.current = incoming;
   const shownRef = useRef(state);
   shownRef.current = state;
-  const endingRef = useRef(ending);
-  endingRef.current = ending;
 
   useEffect(() => {
-    if (incoming.status === 'reading') {
+    if (incoming.status === 'reading' || shownRef.current.status !== 'reading') {
       setState(incoming);
       return;
     }
-    if (shownRef.current.status !== 'reading') {
-      setState(incoming);
-      return;
-    }
-    const now = performance.now();
-    const outcome = outcomeOf(incoming) === 'result' ? 'result' : 'error';
-    const end = endingRef.current ?? planEnding(earliestEnd(now - startedAt), outcome);
-    if (!endingRef.current) setEnding(end);
-    const wait = reduced ? 0 : Math.max(0, startedAt + sheetAt(end) - now);
-    const timer = setTimeout(() => setState(incoming), wait);
+    // The first answer decides the ending; the screen turns to whatever the latest answer is when he is done.
+    setOutcome((o) => (o === 'pending' ? outcomeOf(incoming) : o));
+  }, [incoming]);
+
+  const answered = outcome !== 'pending';
+  const onDone = useCallback(() => setState((s) => (s.status === 'reading' ? latest.current : s)), []);
+  const onEndingShown = useCallback(() => setEndingShown(true), []);
+  useEffect(() => {
+    if (!answered) return;
+    const timer = setTimeout(onDone, HANDOFF_FALLBACK_MS);
     return () => clearTimeout(timer);
-  }, [incoming, reduced, startedAt]);
+  }, [answered, onDone]);
 
   // The mascot stays a moment after the sheet starts to rise, so the sheet covers him instead of him vanishing.
   useEffect(() => {
     if (state.status === 'reading') return;
-    const timer = setTimeout(() => setMascotOn(false), reduced ? 0 : MASCOT_LINGER_MS);
+    setEndingShown(true);
+    const timer = setTimeout(() => setMascotOn(false), MASCOT_LINGER_MS);
     return () => clearTimeout(timer);
-  }, [state.status, reduced]);
+  }, [state.status]);
 
-  return { state, ending, mascotOn };
+  return { state, outcome, endingShown, mascotOn, onEndingShown, onDone };
 }
 
 /** 1 while `on`, then fades to 0 (the pill and the light band, as the mascot starts his ending). */

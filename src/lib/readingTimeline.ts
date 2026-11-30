@@ -1,148 +1,151 @@
-// The "Reading the label" mascot: its frames, where each one sits in the sprite sheets, when he leaves the walk and
-// when the result sheet may rise. Pure maths, so it's unit-tested (readingTimeline.test.ts) and ReadingMascot.tsx only
-// wires it to Animated.
+// The "Reading the label" mascot: which frame of Gopi's reference video shows when, where each frame sits in the sprite
+// sheets, and when the result sheet may rise. Pure maths, so it's unit-tested (readingTimeline.test.ts) and
+// ReadingMascot.tsx only wires it to Animated.
 //
-// The frames are cut from Gopi's reference video (24 fps) and keyed with rembg (https://github.com/danielgatis/rembg).
-// Step 19: they play at 24 fps, every video frame (step 16-18 played every other one, 12 fps, which read as choppy).
-// Five sprite sheets in assets/reading/, each at most 2048 px on a side:
-//   reading-intro.webp        0-22  he lifts the magnifying glass to his eye (video 0-22, plays once)
-//                             23-24 two in-betweens into the walk (the walk's loop seam starts on a different pose)
-//   reading-walk.webp         0-59  the search walk, repeated until the answer comes (video 23-82). The video has no
-//                                   seamless loop, so its first 8 frames morph video 83-90 into 23-30 (OpenCV
-//                                   Farneback optical flow, https://docs.opencv.org/4.x/dc/d6b/group__video__track.html)
-//   reading-aha.webp          0-22  the "Aha!": glass swings down, finger points up (video 122-144)
-//   reading-exit-bridge.webp  two in-betweens from every 6th walk frame into the gentle exit (intro frame 22)
-//   reading-aha-bridge.webp   the same into the Aha (its frame 0); 20-21 from the end of the intro
-// An in-between is ONE pose pushed along the optical flow, never two poses mixed, so nothing is ever see-through.
-// No verdict (or any error) plays the intro backwards instead (he lowers the glass): never the triumphant Aha.
+// Step 20: EVERY cell is a real frame of the reference video (24 fps, keyed with rembg,
+// https://github.com/danielgatis/rembg), played forward in the video's own order, the way Gopi made it:
+//   0-22    he lifts the magnifying glass to his eye
+//   23-90   he walks, searching through it
+//   91-121  he stops and peers at the label, brows knitting (it slows to a near stop by 121)
+//   122-144 the "Aha!": glass swings down, finger points up (barely moving from about 136, still at 144)
+// Step 19 left the walk at any of 10 points through 2 warped in-betweens, and "No verdict" played the lift backwards:
+// he stepped back, his eyes closed and the glass swung down past his face (Gopi: "back step and eyes and mirror").
+// The video has no other place two frames match (tested pose by pose, step20/assets-work/dmat.py), so nothing may skip
+// or reverse: the whole story plays every time, from the shutter, and the answer only picks how it ends.
+//   A verdict: on into the Aha, to the video's last frame; the sheet rises then, over him standing still.
+//   No verdict or any error: he stays at 121, peering, puzzled, and the sheet rises.
+//   Still no answer at 121: he holds the peer, rocking gently through its last frames (121 back to 110 and forward
+//   again: the only part of the video still enough to play both ways) until it comes.
+// 20 fps, 0.83x the video's speed: each frame then shows for exactly 3 refreshes at 60 Hz (6 at 120 Hz). 24 fps
+// alternates 2 and 3 (33 and 50 ms), an uneven beat that reads as judder.
 // Reduce Motion: one still frame of the walk.
 //
 // Everything runs off ONE clock counting frames from the shutter, on the UI thread (native driver). When the answer
-// arrives JS picks the ending's first frame a little ahead of the clock and hands it over; from then on the switch
-// happens on that exact frame, so no pose is ever cut short (Gopi's video showed the last walk pose for 8-51 ms).
+// arrives JS works out the ending a little ahead of the clock and hands it over, so no frame is ever cut short.
 
-export const READING_FPS = 24;
+export const READING_FPS = 20;
 export const FRAME_MS = 1000 / READING_FPS;
-/** The lift: intro frames 0-22. */
-export const INTRO_FRAMES = 23;
-/** The intro sheet also holds the two in-betweens into the walk. */
-export const INTRO_CELLS = INTRO_FRAMES + 2;
-/** Clock frame the walk starts on. */
-export const WALK_START = INTRO_CELLS;
-export const LOOP_FRAMES = 60;
-export const AHA_FRAMES = 23;
-/** Aha frame where the finger is up (video frame 132). */
-export const AHA_FRAME = 10;
-/** Walk frame shown under Reduce Motion (glass at his eye). */
-export const STILL_FRAME = 8;
-/** He can leave the walk after every GATE_EVERY-th walk frame (each has its own in-betweens). */
-export const GATE_EVERY = 6;
-export const GATES = LOOP_FRAMES / GATE_EVERY;
-export const BRIDGE_FRAMES = 2;
-/** First cell of the in-betweens from the end of the intro into the Aha (a fast verdict). */
-export const AHA_INTRO_BRIDGE = GATES * BRIDGE_FRAMES;
+export const VIDEO_FRAMES = 145;
+/** The last frame of the peer, just before the Aha. */
+export const PEER_END = 121;
+/** The waiting rock runs PEER_END -> IDLE_FROM -> PEER_END ... (he has stopped walking by then: legs move < 4%). */
+export const IDLE_FROM = 110;
+export const IDLE_PERIOD = 2 * (PEER_END - IDLE_FROM);
+export const AHA_START = PEER_END + 1;
+export const LAST_FRAME = VIDEO_FRAMES - 1;
+/** After he comes to rest (the Aha's last frame, or the peer on a "No verdict"), the sheet rises this many frames later. */
+export const REST_FRAMES = 2;
+/** Frame shown under Reduce Motion (walking, glass at his eye). */
+export const STILL_FRAME = 31;
 /** The clock runs this many frames (2 minutes; every scan gives up long before). */
 export const CLOCK_FRAMES = 120 * READING_FPS;
+/**
+ * The clock starts half a 60 Hz sample (1/6 frame) in, so its whole frame changes half a refresh away from any sample:
+ * Android's native driver precomputes 60 fps samples whose sums drift by 1e-14, which on an exact boundary could floor
+ * to the frame before and show one pose for 2 refreshes and the next for 4.
+ */
+export const CLOCK_OFFSET = 1 / 6;
 /** JS hands the ending to the UI thread this many frames ahead of the clock, so it always arrives in time. */
 export const LEAD_FRAMES = 2;
-/** The reading screen never just flashes: a very fast answer still shows the mascot this long. */
-export const MIN_SHOW_MS = 600;
-/**
- * After the ending starts: for a result the sheet rises once the whole Aha has played (the finger is up from AHA_FRAME,
- * so the pose holds about half a second). For an error it rises with the glass part way down.
- */
-export const SHEET_DELAY_MS = { result: Math.round(AHA_FRAMES * FRAME_MS), error: 500 } as const;
 
 export type Outcome = 'pending' | 'result' | 'error';
 
 /**
  * Which ending a scan state gets. Only a verdict earns the Aha; "No verdict", network errors and timeouts all
- * arrive as `error` and get the gentle exit.
+ * arrive as `error` and end on the puzzled peer.
  */
 export function outcomeOf(state: { status: 'reading' | 'done' | 'error' }): Outcome {
   return state.status === 'done' ? 'result' : state.status === 'error' ? 'error' : 'pending';
 }
 
-/** A frame count from a time (ms after the shutter): the frame on screen then. */
-export const frameAt = (ms: number) => Math.max(0, Math.floor(ms / FRAME_MS));
+/** The clock frame on screen `ms` after the clock started. */
+export const frameAt = (ms: number) => Math.max(0, Math.floor(ms / FRAME_MS + CLOCK_OFFSET));
 
-/** The first clock frame the ending may start on, for an answer that arrived `arrivedMs` after the shutter. */
-export function earliestEnd(arrivedMs: number): number {
-  return Math.max(Math.ceil(MIN_SHOW_MS / FRAME_MS), frameAt(arrivedMs) + LEAD_FRAMES);
+/** The video frame shown at clock frame f while there is no answer yet. */
+export function waitingFrame(f: number): number {
+  if (f <= PEER_END) return f;
+  const m = (f - PEER_END) % IDLE_PERIOD;
+  return PEER_END - (m <= IDLE_PERIOD / 2 ? m : IDLE_PERIOD - m);
 }
 
 /**
- * How he leaves. `start`: the first frame that isn't the waiting animation. `content`: the first frame of the Aha or
- * of the lowering (after the in-betweens, if any). `bridge`: the first in-between cell in that ending's bridge sheet
- * (-1: none). `lower`: for the gentle exit, the intro frame shown at clock frame f is `lower - f`.
+ * How he ends. From clock frame `start` the video frame is `from + (f - start)`, forward one frame per frame, until
+ * `end` (the Aha's last frame, or PEER_END for "No verdict"), which then holds.
  */
-export type EndingPlan = { outcome: Exclude<Outcome, 'pending'>; start: number; content: number; bridge: number; lower: number };
+export type EndingPlan = { outcome: Exclude<Outcome, 'pending'>; start: number; from: number; end: number };
 
+/** The ending, for an answer the clock can act on from frame `earliest` on. */
 export function planEnding(earliest: number, outcome: Exclude<Outcome, 'pending'>): EndingPlan {
-  if (outcome === 'error' && earliest < INTRO_FRAMES) {
-    // Still lifting the glass: he lowers it again from where he is (frame earliest - 1 was the last one up).
-    return { outcome, start: earliest, content: earliest, bridge: -1, lower: 2 * earliest - 2 };
-  }
-  if (outcome === 'result' && earliest <= INTRO_FRAMES) {
-    // A fast verdict: the lift finishes, then the in-betweens from its last frame into the Aha.
-    return { outcome, start: INTRO_FRAMES, content: INTRO_FRAMES + BRIDGE_FRAMES, bridge: AHA_INTRO_BRIDGE, lower: 0 };
-  }
-  // Walking: finish the walk up to the next gate frame (at most GATE_EVERY - 1 more frames), then its in-betweens.
-  let start = Math.max(earliest, WALK_START + 1);
-  while ((start - 1 - WALK_START) % GATE_EVERY !== 0) start++;
-  const gate = ((start - 1 - WALK_START) % LOOP_FRAMES) / GATE_EVERY;
-  const content = start + BRIDGE_FRAMES;
-  return { outcome, start, content, bridge: gate * BRIDGE_FRAMES, lower: outcome === 'error' ? INTRO_FRAMES - 1 + content : 0 };
+  const end = outcome === 'result' ? LAST_FRAME : PEER_END;
+  // The story plays to PEER_END whatever the answer; the ending only differs after it. Once he is rocking, he heads
+  // forward from the frame he is on (at the top of the rock that is the same frame or the next one).
+  const start = Math.max(earliest, PEER_END + 1);
+  return { outcome, start, from: Math.min(end, waitingFrame(start - 1) + 1), end };
 }
 
-/** When the result sheet rises (ms after the shutter). */
-export const sheetAt = (plan: EndingPlan) => plan.content * FRAME_MS + SHEET_DELAY_MS[plan.outcome];
+/** The video frame on screen at clock frame f (whole). */
+export function shownAt(f: number, plan: EndingPlan | null): number {
+  if (!plan || f < plan.start) return waitingFrame(f);
+  return Math.min(plan.end, plan.from + f - plan.start);
+}
+
+/** Clock frame the ending shows: the Aha's first frame, or him coming to rest on PEER_END. */
+export function endingShownFrame(plan: EndingPlan): number {
+  if (plan.outcome === 'result') return plan.start + (AHA_START - plan.from);
+  // Already on PEER_END the frame before (the story's end, or the top of the rock): he came to rest then.
+  return plan.start + (PEER_END - plan.from) - (waitingFrame(plan.start - 1) === PEER_END ? 1 : 0);
+}
+
+/** Clock frame the result sheet rises on: he is still (the Aha's last frame, or resting on the peer). */
+export const sheetFrame = (plan: EndingPlan) =>
+  (plan.outcome === 'result' ? plan.start + (LAST_FRAME - plan.from) : endingShownFrame(plan)) + REST_FRAMES;
 
 /** Far beyond the clock: "not yet". */
 export const NEVER = 1e6;
 
 /** The numbers JS hands to the UI thread for a plan (see graphFrame). */
-export type EndingValues = { start: number; exitBridge: number; lowerAt: number; ahaBridge: number; ahaAt: number; lower: number; bridge: number };
-export const WAITING: EndingValues = { start: NEVER, exitBridge: NEVER, lowerAt: NEVER, ahaBridge: NEVER, ahaAt: NEVER, lower: 0, bridge: 0 };
-export function endingValues(plan: EndingPlan): EndingValues {
-  const exit = plan.outcome === 'error';
-  return {
-    start: plan.start,
-    exitBridge: exit ? plan.start : NEVER,
-    lowerAt: exit ? plan.content : NEVER,
-    ahaBridge: exit ? NEVER : plan.start,
-    ahaAt: exit ? NEVER : plan.content,
-    lower: exit ? plan.lower : 0,
-    bridge: Math.max(0, plan.bridge),
-  };
+export type EndingValues = { start: number; from: number; end: number };
+export const WAITING: EndingValues = { start: NEVER, from: 0, end: 0 };
+export const endingValues = (plan: EndingPlan): EndingValues => ({ start: plan.start, from: plan.from, end: plan.end });
+
+/** What Animated.interpolate computes (linear between points, clamped), so the graph's arithmetic can be replayed here. */
+export function interpolate(t: { inputRange: readonly number[]; outputRange: readonly number[] }, v: number) {
+  const r = t.inputRange;
+  const o = t.outputRange;
+  if (v <= r[0]) return o[0];
+  if (v >= r[r.length - 1]) return o[o.length - 1];
+  let i = 1;
+  while (r[i] < v) i++;
+  return o[i - 1] + ((v - r[i - 1]) / (r[i] - r[i - 1])) * (o[i] - o[i - 1]);
 }
 
-export type Shown = { layer: 'intro' | 'walk' | 'exitBridge' | 'ahaBridge' | 'aha'; frame: number };
+/** Interpolate tables the graph uses (ReadingMascot builds the same nodes from them). */
+export const STEP = { inputRange: [-1, 0], outputRange: [0, 1] } as const;
+/** max(0, x) for any x the clock reaches. */
+export const RELU = { inputRange: [0, 1e5], outputRange: [0, 1e5] } as const;
+/** The rock: 0 .. IDLE_PERIOD/2 .. 0. */
+export const ROCK = { inputRange: [0, IDLE_PERIOD / 2, IDLE_PERIOD], outputRange: [0, IDLE_PERIOD / 2, 0] } as const;
 
-/** What is on screen at clock frame f (whole), waiting or with an ending planned. The reference for the graph. */
-export function shownAt(f: number, plan: EndingPlan | null): Shown {
-  if (!plan || f < plan.start) return f < WALK_START ? { layer: 'intro', frame: f } : { layer: 'walk', frame: (f - WALK_START) % LOOP_FRAMES };
-  if (f < plan.content) return { layer: plan.outcome === 'error' ? 'exitBridge' : 'ahaBridge', frame: plan.bridge + f - plan.start };
-  if (plan.outcome === 'result') return { layer: 'aha', frame: Math.min(AHA_FRAMES - 1, f - plan.content) };
-  return { layer: 'intro', frame: Math.max(0, plan.lower - f) };
-}
+/** 0 before 0, 1 from 0 on, for a whole number. */
+export const step = (x: number) => interpolate(STEP, x);
 
-/** 0 before 0, 1 from 0 on, for a whole number: interpolate([-1, 0] -> [0, 1], clamped), as the graph builds it. */
-export const step = (x: number) => Math.min(1, Math.max(0, x + 1));
+/** The sprite sheets: which video frames each holds. */
+export type Part = { sheet: SpriteSheet; first: number };
 
 /**
- * Each layer's opacity (always exactly 0 or 1) and frame, from the clock's whole frame f and the EndingValues, with
- * the same arithmetic ReadingMascot builds from Animated nodes (add, multiply, modulo, clamped interpolate).
+ * The video frame (whole) and each sheet's opacity (exactly 0 or 1) and cell, from the clock's whole frame f and
+ * the EndingValues, with the same arithmetic ReadingMascot builds from Animated nodes (add, multiply, modulo,
+ * clamped interpolate). Any float residue is rounded off once, at the end (x + 0.5, whole).
  */
 export function graphFrame(f: number, v: EndingValues) {
+  const d = interpolate(RELU, f - PEER_END);
+  const waiting = f - d - interpolate(ROCK, ((d % IDLE_PERIOD) + IDLE_PERIOD) % IDLE_PERIOD);
   const ended = step(f - v.start);
-  const walking = step(f - WALK_START);
+  const ending = v.end - interpolate(RELU, v.end - v.from - (f - v.start));
+  const frame = frameIndex(waiting + ended * (ending - waiting) + 0.5);
   return {
-    intro: { on: (1 - walking) * (1 - ended) + step(f - v.lowerAt), frame: f + ended * (v.lower - 2 * f) },
-    walk: { on: walking * (1 - ended), frame: (f + LOOP_FRAMES - WALK_START) % LOOP_FRAMES },
-    exitBridge: { on: step(f - v.exitBridge) - step(f - v.lowerAt), frame: v.bridge + f - v.start },
-    ahaBridge: { on: step(f - v.ahaBridge) - step(f - v.ahaAt), frame: v.bridge + f - v.start },
-    aha: { on: step(f - v.ahaAt), frame: f - v.ahaAt },
+    frame,
+    parts: PARTS.map(({ sheet, first }) => ({ on: step(frame - first) - step(frame - (first + sheet.frames)), cell: frame - first })),
   };
 }
 
@@ -151,12 +154,16 @@ export type SpriteSheet = { frames: number; cols: number; cell: readonly [number
 /** Each cell has a 2 px transparent gutter, so neighbouring frames never bleed in when the sheet is scaled. */
 export const GUTTER = 2;
 export const FRAME_SIZE = [270, 340] as const;
-export const INTRO_SHEET: SpriteSheet = { frames: INTRO_CELLS, cols: 5, cell: [222, 263], box: [43, 77, 261, 336], size: [1110, 1315] };
-export const WALK_SHEET: SpriteSheet = { frames: LOOP_FRAMES, cols: 9, cell: [223, 269], box: [42, 75, 261, 340], size: [2007, 1883] };
-export const AHA_SHEET: SpriteSheet = { frames: AHA_FRAMES, cols: 6, cell: [269, 331], box: [1, 1, 266, 328], size: [1614, 1324] };
-export const EXIT_BRIDGE_SHEET: SpriteSheet = { frames: GATES * BRIDGE_FRAMES, cols: 5, cell: [222, 265], box: [43, 77, 261, 338], size: [1110, 1060] };
-export const AHA_BRIDGE_SHEET: SpriteSheet = { frames: GATES * BRIDGE_FRAMES + BRIDGE_FRAMES, cols: 6, cell: [223, 268], box: [44, 75, 263, 339], size: [1338, 1072] };
-export const SHEETS = [INTRO_SHEET, WALK_SHEET, AHA_SHEET, EXIT_BRIDGE_SHEET, AHA_BRIDGE_SHEET] as const;
+export const START_SHEET: SpriteSheet = { frames: 63, cols: 9, cell: [221, 257], box: [44, 77, 261, 330], size: [1989, 1799] };
+export const SEARCH_SHEET: SpriteSheet = { frames: 56, cols: 8, cell: [232, 265], box: [38, 79, 266, 340], size: [1856, 1855] };
+export const END_SHEET: SpriteSheet = { frames: 26, cols: 7, cell: [269, 331], box: [1, 1, 266, 328], size: [1883, 1324] };
+/** reading-start.webp: video 0-62; reading-search.webp: 63-118; reading-end.webp: 119-144. */
+export const PARTS: readonly Part[] = [
+  { sheet: START_SHEET, first: 0 },
+  { sheet: SEARCH_SHEET, first: 63 },
+  { sheet: END_SHEET, first: 119 },
+];
+export const SHEETS = PARTS.map((p) => p.sheet);
 
 /** Top-left of frame `i` in the sheet, in sheet px (negated, ready for a translate). */
 export function cellOffset(sheet: SpriteSheet, i: number) {
