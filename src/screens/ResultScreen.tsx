@@ -2,18 +2,24 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, Easing, Image, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Character, CharacterView, type Mood, moodForVerdict } from '../components/Character';
+import { CharacterView, characterSize, type Mood, moodForVerdict } from '../components/Character';
 import { CrystalBurst } from '../components/CrystalSwarm';
 import { Header, ProfileButton, Scrims, type Sheet } from '../components/Chrome';
 import { Glass } from '../components/Glass';
+import { ReadingMascot } from '../components/ReadingMascot';
 import { GlossaryCard, type Pick } from '../components/GlossaryCard';
 import { SmallMascot, useSmallMascotClearance } from '../components/SmallMascot';
 import { ResultSheet, VerdictContent } from '../components/VerdictPanel';
 import { colors, fonts, mint } from '../theme';
 import { MintSlab, useCrystalReducedMotion, useReducedMotionSetting } from '../components/CrystalVerdict';
+import { exitAt, nextStatusAt, readingStatus, SHEET_DELAY_MS } from '../lib/readingTimeline';
 import type { ScanResult } from '../types';
 
 const CUBE = 130;
+/** The reading mascot is a little taller than the old cube box: the clips include his raised arm for the Aha. */
+const READING_HEIGHT = 1.094;
+/** After the sheet starts to rise, the reading mascot stays until the sheet has covered him. */
+const MASCOT_LINGER_MS = 450;
 const PERCH = 22; // how far the cube's feet sink below the sheet's top edge
 
 export type ScanState =
@@ -31,9 +37,14 @@ type Props = {
   tagline?: string;
 };
 
-/** The captured photo frozen full screen. While reading, a light band sweeps it; then the result sheet rises. */
-export function ResultScreen({ photoUri, state, onScanAnother, onOpenSheet, gentle, tagline }: Props) {
+/**
+ * The captured photo frozen full screen. While reading, a light band sweeps it and the mascot searches the label
+ * (ReadingMascot); when the answer comes he has his "Aha!" (or lowers the glass on an error), then the result sheet rises.
+ */
+export function ResultScreen({ photoUri, state: incoming, onScanAnother, onOpenSheet, gentle, tagline }: Props) {
   const insets = useSafeAreaInsets();
+  const reduced = useReducedMotionSetting();
+  const { state, ending, startedAt, mascotOn } = useReadingHandoff(incoming, reduced === true);
   const window = useWindowDimensions();
   const [headerBottom, setHeaderBottom] = useState(insets.top + 60);
   const [sheetHeight, setSheetHeight] = useState(0);
@@ -49,13 +60,19 @@ export function ResultScreen({ photoUri, state, onScanAnother, onOpenSheet, gent
   const sheetRect = sheetHeight > 0 ? { x: 0, y: window.height - sheetHeight, width: window.width, height: sheetHeight } : null;
 
   const action = { label: state.status === 'done' ? 'Scan another' : 'Try again', onPress: onScanAnother };
+  const reading = state.status === 'reading';
+  const fade = useFadeOut(reading && ending === null, reduced === true);
 
   return (
     <View style={styles.fill}>
       <Image source={{ uri: photoUri }} style={StyleSheet.absoluteFill} resizeMode="cover" />
       <LinearGradient pointerEvents="none" colors={[mint.paperClear, mint.photoFadeMid, mint.photoFadeEnd]} locations={[0, .3, 1]} style={StyleSheet.absoluteFill} />
       <Scrims topHeight="22%" bottom="none" />
-      {state.status === 'reading' && <Shimmer height={window.height} />}
+      {reading && (
+        <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { opacity: fade }]}>
+          <Shimmer height={window.height} />
+        </Animated.View>
+      )}
       {/* Only once a verdict is on screen: nothing is drawn while the label is being read, or for "No verdict". */}
       {state.status === 'done' && <CrystalBurst verdict={state.result.verdict} sheet={sheetRect} skip={state.listsPending} />}
 
@@ -70,19 +87,26 @@ export function ResultScreen({ photoUri, state, onScanAnother, onOpenSheet, gent
         </View>
       </SafeAreaView>
 
-      {state.status === 'reading' && (
-        <>
-          <View style={styles.pillSlot} pointerEvents="none">
-            <Glass style={styles.pill}>
-              <ActivityIndicator size="small" color="#FFFFFF" />
-              <Text style={styles.pillText}>Reading the label</Text>
-            </Glass>
-          </View>
-          <Character mood="scanning" bottom={insets.bottom + 40} />
-        </>
+      {reading && (
+        <Animated.View style={[styles.pillSlot, { opacity: fade }]} pointerEvents="none">
+          <Glass style={[styles.pill, { maxWidth: window.width - 40 }]}>
+            <ActivityIndicator size="small" color="#FFFFFF" />
+            <StatusLine startedAt={startedAt} still={reduced === true} />
+          </Glass>
+        </Animated.View>
+      )}
+      {mascotOn && (
+        <ReadingMascot
+          height={characterSize(window.width) * READING_HEIGHT}
+          startedAt={startedAt}
+          exitAt={ending?.at ?? null}
+          outcome={ending?.outcome ?? 'pending'}
+          bottom={insets.bottom + 40}
+          left={4}
+        />
       )}
 
-      {state.status !== 'reading' && (
+      {!reading && (
         <>
           {/* Siblings in one fragment: their keys must differ, or React warns about duplicate keys. Keyed by status so
               the sheet slides up and the cube hops in again when the result changes between a verdict and No verdict. */}
@@ -159,6 +183,85 @@ function HopCube({ mood, bottom, right }: { mood: Mood; bottom: number; right: n
   );
 }
 
+type Ending = { at: number; outcome: 'result' | 'error' };
+
+/**
+ * Holds the reading screen a moment after the answer arrives, so the mascot can react before the sheet rises:
+ * `ending` is when he starts (never before 0.6 s on screen), and `state` turns to the answer once the Aha pose is
+ * reached (or the glass is part way down on an error). Later updates (the lists arriving) pass straight through.
+ * Reduce Motion: the answer shows at once, as before.
+ */
+function useReadingHandoff(incoming: ScanState, reduced: boolean) {
+  const startedAt = useRef(performance.now()).current;
+  const [state, setState] = useState<ScanState>(incoming);
+  const [ending, setEnding] = useState<Ending | null>(null);
+  const [mascotOn, setMascotOn] = useState(incoming.status === 'reading');
+  const shownRef = useRef(state);
+  shownRef.current = state;
+  const endingRef = useRef(ending);
+  endingRef.current = ending;
+
+  useEffect(() => {
+    if (incoming.status === 'reading') {
+      setState(incoming);
+      return;
+    }
+    if (shownRef.current.status !== 'reading') {
+      setState(incoming);
+      return;
+    }
+    const now = performance.now();
+    const outcome = incoming.status === 'done' ? 'result' : 'error';
+    const end = endingRef.current ?? { at: startedAt + exitAt(now - startedAt), outcome };
+    if (!endingRef.current) setEnding(end);
+    const wait = reduced ? 0 : Math.max(0, end.at + SHEET_DELAY_MS[end.outcome] - now);
+    const timer = setTimeout(() => setState(incoming), wait);
+    return () => clearTimeout(timer);
+  }, [incoming, reduced, startedAt]);
+
+  // The mascot stays a moment after the sheet starts to rise, so the sheet covers him instead of him vanishing.
+  useEffect(() => {
+    if (state.status === 'reading') return;
+    const timer = setTimeout(() => setMascotOn(false), reduced ? 0 : MASCOT_LINGER_MS);
+    return () => clearTimeout(timer);
+  }, [state.status, reduced]);
+
+  return { state, ending, startedAt, mascotOn };
+}
+
+/** 1 while `on`, then fades to 0 (the pill and the light band, as the mascot starts his ending). */
+function useFadeOut(on: boolean, reduced: boolean) {
+  const v = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    if (on) return;
+    if (reduced) { v.setValue(0); return; }
+    const anim = Animated.timing(v, { toValue: 0, duration: 200, easing: Easing.out(Easing.quad), useNativeDriver: true });
+    anim.start();
+    return () => anim.stop();
+  }, [on, reduced, v]);
+  return v;
+}
+
+/** The pill's words, stepping on a timer (the model reports no progress, so they never say how far along). */
+function StatusLine({ startedAt, still }: { startedAt: number; still: boolean }) {
+  const [text, setText] = useState(() => readingStatus(performance.now() - startedAt));
+  const opacity = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    const next = nextStatusAt(performance.now() - startedAt);
+    if (next === null) return;
+    const timer = setTimeout(() => setText(readingStatus(next)), Math.max(0, startedAt + next - performance.now()));
+    return () => clearTimeout(timer);
+  }, [text, startedAt]);
+  useEffect(() => {
+    if (still) { opacity.setValue(1); return; }
+    opacity.setValue(0);
+    const anim = Animated.timing(opacity, { toValue: 1, duration: 250, easing: Easing.out(Easing.quad), useNativeDriver: true });
+    anim.start();
+    return () => anim.stop();
+  }, [text, still, opacity]);
+  return <Animated.Text style={[styles.pillText, { opacity }]}>{text}</Animated.Text>;
+}
+
 /** A soft band of light sweeping down the frozen photo, like the label is being read. */
 function Shimmer({ height }: { height: number }) {
   const y = useRef(new Animated.Value(0)).current;
@@ -184,8 +287,9 @@ const styles = StyleSheet.create({
   fill: { flex: 1, backgroundColor: 'transparent' },
   shimmer: { position: 'absolute', left: 0, right: 0, top: 0, height: 160 },
   pillSlot: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center', paddingBottom: 60 },
-  pill: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 22, height: 54, borderRadius: 27 },
-  pillText: { fontFamily: fonts.serifMedium, fontSize: 19, color: colors.text },
+  // minHeight (was height): the long-wait line wraps onto a second line.
+  pill: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 22, paddingVertical: 15, minHeight: 54, borderRadius: 27 },
+  pillText: { flexShrink: 1, fontFamily: fonts.serifMedium, fontSize: 19, lineHeight: 24, color: colors.text },
   errorTitle: { flexShrink: 1, fontFamily: fonts.black, fontSize: 42, lineHeight: 48, color: mint.ink, letterSpacing: -1.5 },
   errorHero: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
   errorRule: { height: 1, backgroundColor: mint.ink, marginTop: 16, marginBottom: 10 },
