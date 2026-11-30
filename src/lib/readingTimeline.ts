@@ -1,34 +1,55 @@
-// The "Reading the label" mascot: its frames, where each one sits in the sprite sheets, and when the result sheet
-// may rise. Pure maths, so it's unit-tested (readingTimeline.test.ts) and ReadingMascot.tsx only wires it to Animated.
+// The "Reading the label" mascot: its frames, where each one sits in the sprite sheets, when he leaves the walk and
+// when the result sheet may rise. Pure maths, so it's unit-tested (readingTimeline.test.ts) and ReadingMascot.tsx only
+// wires it to Animated.
 //
 // The frames are cut from Gopi's reference video (24 fps) and keyed with rembg (https://github.com/danielgatis/rembg).
-// They play at 12 fps (every other video frame, "on twos"), packed into two sprite sheets in assets/reading/:
-//   reading-search.webp  frames 0-11  the intro: he lifts the magnifying glass to his eye (video 0-22, plays once)
-//                        frames 12-41 the search walk, repeated until the answer comes (video 23-81). The video has
-//                        no seamless loop, so the walk's first 4 frames morph video 83-89 into 23-29 (OpenCV
-//                        Farneback optical flow, https://docs.opencv.org/4.x/dc/d6b/group__video__track.html)
-//   reading-aha.webp     frames 0-11  the "Aha!": glass swings down, finger points up (video 122-144)
+// Step 19: they play at 24 fps, every video frame (step 16-18 played every other one, 12 fps, which read as choppy).
+// Five sprite sheets in assets/reading/, each at most 2048 px on a side:
+//   reading-intro.webp        0-22  he lifts the magnifying glass to his eye (video 0-22, plays once)
+//                             23-24 two in-betweens into the walk (the walk's loop seam starts on a different pose)
+//   reading-walk.webp         0-59  the search walk, repeated until the answer comes (video 23-82). The video has no
+//                                   seamless loop, so its first 8 frames morph video 83-90 into 23-30 (OpenCV
+//                                   Farneback optical flow, https://docs.opencv.org/4.x/dc/d6b/group__video__track.html)
+//   reading-aha.webp          0-22  the "Aha!": glass swings down, finger points up (video 122-144)
+//   reading-exit-bridge.webp  two in-betweens from every 6th walk frame into the gentle exit (intro frame 22)
+//   reading-aha-bridge.webp   the same into the Aha (its frame 0); 20-21 from the end of the intro
+// An in-between is ONE pose pushed along the optical flow, never two poses mixed, so nothing is ever see-through.
 // No verdict (or any error) plays the intro backwards instead (he lowers the glass): never the triumphant Aha.
 // Reduce Motion: one still frame of the walk.
+//
+// Everything runs off ONE clock counting frames from the shutter, on the UI thread (native driver). When the answer
+// arrives JS picks the ending's first frame a little ahead of the clock and hands it over; from then on the switch
+// happens on that exact frame, so no pose is ever cut short (Gopi's video showed the last walk pose for 8-51 ms).
 
-export const READING_FPS = 12;
+export const READING_FPS = 24;
 export const FRAME_MS = 1000 / READING_FPS;
-export const INTRO_FRAMES = 12;
-export const LOOP_FRAMES = 30;
-export const AHA_FRAMES = 12;
+/** The lift: intro frames 0-22. */
+export const INTRO_FRAMES = 23;
+/** The intro sheet also holds the two in-betweens into the walk. */
+export const INTRO_CELLS = INTRO_FRAMES + 2;
+/** Clock frame the walk starts on. */
+export const WALK_START = INTRO_CELLS;
+export const LOOP_FRAMES = 60;
+export const AHA_FRAMES = 23;
 /** Aha frame where the finger is up (video frame 132). */
-export const AHA_FRAME = 5;
-/** Search-sheet frame shown under Reduce Motion (the walk, glass at his eye). */
-export const STILL_FRAME = INTRO_FRAMES + 4;
-// The ending cuts straight to its first frame on a frame boundary, like the rest of the 12 fps animation. Step 16
-// cross-dissolved over two frames; on the phone that showed both poses at once, half see-through (Gopi's video,
-// 9.97-10.13 s).
+export const AHA_FRAME = 10;
+/** Walk frame shown under Reduce Motion (glass at his eye). */
+export const STILL_FRAME = 8;
+/** He can leave the walk after every GATE_EVERY-th walk frame (each has its own in-betweens). */
+export const GATE_EVERY = 6;
+export const GATES = LOOP_FRAMES / GATE_EVERY;
+export const BRIDGE_FRAMES = 2;
+/** First cell of the in-betweens from the end of the intro into the Aha (a fast verdict). */
+export const AHA_INTRO_BRIDGE = GATES * BRIDGE_FRAMES;
+/** The clock runs this many frames (2 minutes; every scan gives up long before). */
+export const CLOCK_FRAMES = 120 * READING_FPS;
+/** JS hands the ending to the UI thread this many frames ahead of the clock, so it always arrives in time. */
+export const LEAD_FRAMES = 2;
 /** The reading screen never just flashes: a very fast answer still shows the mascot this long. */
 export const MIN_SHOW_MS = 600;
 /**
  * After the ending starts: for a result the sheet rises once the whole Aha has played (the finger is up from AHA_FRAME,
- * so the pose holds about 0.6 s; step 16 raised the sheet at AHA_FRAME and covered him after about 0.3 s). For an
- * error it rises with the glass part way down.
+ * so the pose holds about half a second). For an error it rises with the glass part way down.
  */
 export const SHEET_DELAY_MS = { result: Math.round(AHA_FRAMES * FRAME_MS), error: 500 } as const;
 
@@ -42,42 +63,87 @@ export function outcomeOf(state: { status: 'reading' | 'done' | 'error' }): Outc
   return state.status === 'done' ? 'result' : state.status === 'error' ? 'error' : 'pending';
 }
 
-/** When the mascot starts its ending, given when the answer arrived (ms after the shutter). */
-export function exitAt(arrivedMs: number): number {
-  return Math.max(arrivedMs, MIN_SHOW_MS);
-}
+/** A frame count from a time (ms after the shutter): the frame on screen then. */
+export const frameAt = (ms: number) => Math.max(0, Math.floor(ms / FRAME_MS));
 
-/** How long to hold the reading screen after the answer arrives before the result sheet rises (ms). */
-export function revealDelay(arrivedMs: number, outcome: Exclude<Outcome, 'pending'>, reducedMotion = false): number {
-  if (reducedMotion) return 0;
-  return exitAt(arrivedMs) + SHEET_DELAY_MS[outcome] - arrivedMs;
-}
-
-const frameAt = (ms: number) => Math.max(0, Math.floor(ms / FRAME_MS));
-
-/** Search-sheet frame `ms` after the shutter while waiting: the intro once, then the walk forever. */
-export function searchFrameAt(ms: number): number {
-  const f = frameAt(ms);
-  return f < INTRO_FRAMES ? f : INTRO_FRAMES + ((f - INTRO_FRAMES) % LOOP_FRAMES);
+/** The first clock frame the ending may start on, for an answer that arrived `arrivedMs` after the shutter. */
+export function earliestEnd(arrivedMs: number): number {
+  return Math.max(Math.ceil(MIN_SHOW_MS / FRAME_MS), frameAt(arrivedMs) + LEAD_FRAMES);
 }
 
 /**
- * The same thing as ReadingMascot's Animated graph computes it on the UI thread, from two clocks started together:
- * `intro` runs 0 → INTRO_FRAMES once, `walk` runs 0 → LOOP_FRAMES and repeats. Both are cut to whole frames first
- * (frameIndex), so the result is always a whole frame. The walk is shifted so it is on its first frame exactly when
- * the intro ends. Kept here so the test can check the graph against searchFrameAt.
+ * How he leaves. `start`: the first frame that isn't the waiting animation. `content`: the first frame of the Aha or
+ * of the lowering (after the in-betweens, if any). `bridge`: the first in-between cell in that ending's bridge sheet
+ * (-1: none). `lower`: for the gentle exit, the intro frame shown at clock frame f is `lower - f`.
  */
-export const WALK_SHIFT = LOOP_FRAMES - (INTRO_FRAMES % LOOP_FRAMES);
-export function searchIndex(intro: number, walk: number): number {
-  const i = frameIndex(intro);
-  const done = Math.min(1, Math.max(0, i - (INTRO_FRAMES - 1)));
-  const phase = (((frameIndex(walk) + WALK_SHIFT) % LOOP_FRAMES) + LOOP_FRAMES) % LOOP_FRAMES;
-  return i + done * (INTRO_FRAMES + phase - i);
+export type EndingPlan = { outcome: Exclude<Outcome, 'pending'>; start: number; content: number; bridge: number; lower: number };
+
+export function planEnding(earliest: number, outcome: Exclude<Outcome, 'pending'>): EndingPlan {
+  if (outcome === 'error' && earliest < INTRO_FRAMES) {
+    // Still lifting the glass: he lowers it again from where he is (frame earliest - 1 was the last one up).
+    return { outcome, start: earliest, content: earliest, bridge: -1, lower: 2 * earliest - 2 };
+  }
+  if (outcome === 'result' && earliest <= INTRO_FRAMES) {
+    // A fast verdict: the lift finishes, then the in-betweens from its last frame into the Aha.
+    return { outcome, start: INTRO_FRAMES, content: INTRO_FRAMES + BRIDGE_FRAMES, bridge: AHA_INTRO_BRIDGE, lower: 0 };
+  }
+  // Walking: finish the walk up to the next gate frame (at most GATE_EVERY - 1 more frames), then its in-betweens.
+  let start = Math.max(earliest, WALK_START + 1);
+  while ((start - 1 - WALK_START) % GATE_EVERY !== 0) start++;
+  const gate = ((start - 1 - WALK_START) % LOOP_FRAMES) / GATE_EVERY;
+  const content = start + BRIDGE_FRAMES;
+  return { outcome, start, content, bridge: gate * BRIDGE_FRAMES, lower: outcome === 'error' ? INTRO_FRAMES - 1 + content : 0 };
 }
 
-/** The intro frame the gentle exit lowers the glass from: where he is in the intro, or its top once he's walking. */
-export function lowerFrom(exitMs: number): number {
-  return Math.min(INTRO_FRAMES - 1, frameAt(exitMs));
+/** When the result sheet rises (ms after the shutter). */
+export const sheetAt = (plan: EndingPlan) => plan.content * FRAME_MS + SHEET_DELAY_MS[plan.outcome];
+
+/** Far beyond the clock: "not yet". */
+export const NEVER = 1e6;
+
+/** The numbers JS hands to the UI thread for a plan (see graphFrame). */
+export type EndingValues = { start: number; exitBridge: number; lowerAt: number; ahaBridge: number; ahaAt: number; lower: number; bridge: number };
+export const WAITING: EndingValues = { start: NEVER, exitBridge: NEVER, lowerAt: NEVER, ahaBridge: NEVER, ahaAt: NEVER, lower: 0, bridge: 0 };
+export function endingValues(plan: EndingPlan): EndingValues {
+  const exit = plan.outcome === 'error';
+  return {
+    start: plan.start,
+    exitBridge: exit ? plan.start : NEVER,
+    lowerAt: exit ? plan.content : NEVER,
+    ahaBridge: exit ? NEVER : plan.start,
+    ahaAt: exit ? NEVER : plan.content,
+    lower: exit ? plan.lower : 0,
+    bridge: Math.max(0, plan.bridge),
+  };
+}
+
+export type Shown = { layer: 'intro' | 'walk' | 'exitBridge' | 'ahaBridge' | 'aha'; frame: number };
+
+/** What is on screen at clock frame f (whole), waiting or with an ending planned. The reference for the graph. */
+export function shownAt(f: number, plan: EndingPlan | null): Shown {
+  if (!plan || f < plan.start) return f < WALK_START ? { layer: 'intro', frame: f } : { layer: 'walk', frame: (f - WALK_START) % LOOP_FRAMES };
+  if (f < plan.content) return { layer: plan.outcome === 'error' ? 'exitBridge' : 'ahaBridge', frame: plan.bridge + f - plan.start };
+  if (plan.outcome === 'result') return { layer: 'aha', frame: Math.min(AHA_FRAMES - 1, f - plan.content) };
+  return { layer: 'intro', frame: Math.max(0, plan.lower - f) };
+}
+
+/** 0 before 0, 1 from 0 on, for a whole number: interpolate([-1, 0] -> [0, 1], clamped), as the graph builds it. */
+export const step = (x: number) => Math.min(1, Math.max(0, x + 1));
+
+/**
+ * Each layer's opacity (always exactly 0 or 1) and frame, from the clock's whole frame f and the EndingValues, with
+ * the same arithmetic ReadingMascot builds from Animated nodes (add, multiply, modulo, clamped interpolate).
+ */
+export function graphFrame(f: number, v: EndingValues) {
+  const ended = step(f - v.start);
+  const walking = step(f - WALK_START);
+  return {
+    intro: { on: (1 - walking) * (1 - ended) + step(f - v.lowerAt), frame: f + ended * (v.lower - 2 * f) },
+    walk: { on: walking * (1 - ended), frame: (f + LOOP_FRAMES - WALK_START) % LOOP_FRAMES },
+    exitBridge: { on: step(f - v.exitBridge) - step(f - v.lowerAt), frame: v.bridge + f - v.start },
+    ahaBridge: { on: step(f - v.ahaBridge) - step(f - v.ahaAt), frame: v.bridge + f - v.start },
+    aha: { on: step(f - v.ahaAt), frame: f - v.ahaAt },
+  };
 }
 
 /** A sprite sheet: `frames` cells of `cell` px in a `cols`-wide grid; `box` is where a cell sits in the 270 x 340 frame. */
@@ -85,8 +151,12 @@ export type SpriteSheet = { frames: number; cols: number; cell: readonly [number
 /** Each cell has a 2 px transparent gutter, so neighbouring frames never bleed in when the sheet is scaled. */
 export const GUTTER = 2;
 export const FRAME_SIZE = [270, 340] as const;
-export const SEARCH_SHEET: SpriteSheet = { frames: INTRO_FRAMES + LOOP_FRAMES, cols: 7, cell: [222, 269], box: [43, 75, 261, 340], size: [1554, 1614] };
-export const AHA_SHEET: SpriteSheet = { frames: AHA_FRAMES, cols: 4, cell: [268, 331], box: [2, 1, 266, 328], size: [1072, 993] };
+export const INTRO_SHEET: SpriteSheet = { frames: INTRO_CELLS, cols: 5, cell: [222, 263], box: [43, 77, 261, 336], size: [1110, 1315] };
+export const WALK_SHEET: SpriteSheet = { frames: LOOP_FRAMES, cols: 9, cell: [223, 269], box: [42, 75, 261, 340], size: [2007, 1883] };
+export const AHA_SHEET: SpriteSheet = { frames: AHA_FRAMES, cols: 6, cell: [269, 331], box: [1, 1, 266, 328], size: [1614, 1324] };
+export const EXIT_BRIDGE_SHEET: SpriteSheet = { frames: GATES * BRIDGE_FRAMES, cols: 5, cell: [222, 265], box: [43, 77, 261, 338], size: [1110, 1060] };
+export const AHA_BRIDGE_SHEET: SpriteSheet = { frames: GATES * BRIDGE_FRAMES + BRIDGE_FRAMES, cols: 6, cell: [223, 268], box: [44, 75, 263, 339], size: [1338, 1072] };
+export const SHEETS = [INTRO_SHEET, WALK_SHEET, AHA_SHEET, EXIT_BRIDGE_SHEET, AHA_BRIDGE_SHEET] as const;
 
 /** Top-left of frame `i` in the sheet, in sheet px (negated, ready for a translate). */
 export function cellOffset(sheet: SpriteSheet, i: number) {
@@ -141,4 +211,9 @@ export function readingStatus(ms: number): string {
 export function nextStatusAt(ms: number): number | null {
   for (const [at] of READING_STEPS) if (at > ms) return at;
   return null;
+}
+
+/** Lines the pill may use for a status: one for the short steps (Android must never wrap them), two for the long wait. */
+export function statusLines(text: string): 1 | 2 {
+  return text === READING_STEPS[READING_STEPS.length - 1][1] ? 2 : 1;
 }

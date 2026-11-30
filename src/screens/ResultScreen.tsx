@@ -1,6 +1,6 @@
 import { LinearGradient } from 'expo-linear-gradient';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, Easing, Image, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Animated, Easing, Image, PixelRatio, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CharacterView, type Mood, moodForVerdict } from '../components/Character';
 import { CrystalBurst } from '../components/CrystalSwarm';
@@ -12,7 +12,7 @@ import { SmallMascot, useSmallMascotClearance } from '../components/SmallMascot'
 import { ResultSheet, VerdictContent } from '../components/VerdictPanel';
 import { colors, fonts, mint } from '../theme';
 import { MintSlab, useCrystalReducedMotion, useReducedMotionSetting } from '../components/CrystalVerdict';
-import { exitAt, nextStatusAt, outcomeOf, readingStatus, SHEET_DELAY_MS } from '../lib/readingTimeline';
+import { earliestEnd, type EndingPlan, nextStatusAt, outcomeOf, planEnding, readingStatus, sheetAt, statusLines } from '../lib/readingTimeline';
 import type { ScanResult } from '../types';
 
 const CUBE = 130;
@@ -21,6 +21,15 @@ const MASCOT_LINGER_MS = 450;
 /** If the photo hasn't drawn by then, show the reading screen anyway (the camera closes under it). */
 const PHOTO_WAIT_MS = 1500;
 const PERCH = 22; // how far the cube's feet sink below the sheet's top edge
+/** The mint wash and the dark top band fade in over the frozen photo, so the screen doesn't brighten in one frame. */
+const WASH_FADE_MS = 220;
+/**
+ * The pill keeps one width for every short status line, so it doesn't jump wider when the words change (Gopi's video,
+ * 8.87 s): room for the widest, "Checking for added sugars" (206 pt in Newsreader Medium Italic 19), plus the spinner
+ * (20), its margin (12), the padding (2 x 22) and slack for the italic overhang.
+ */
+const PILL_TEXT_WIDTH = 222;
+const PILL_CHROME = 20 + 12 + 44;
 
 export type ScanState =
   | { status: 'reading' }
@@ -83,15 +92,9 @@ export function ResultScreen({ photoUri, startedAt, onPhotoShown, state: incomin
 
   return (
     <View style={styles.fill}>
-      {/* Invisible until it has drawn, then shown in the same frame as its gradient (Gopi's video showed the bare photo
-          for two frames first, 8.57-8.59 s). */}
+      {/* Invisible until it has drawn, then shown at once; its wash fades in over it (Wash). */}
       {photoUri && <Image source={{ uri: photoUri }} style={[StyleSheet.absoluteFill, !photoShown && styles.hidden]} resizeMode="cover" fadeDuration={0} onLoad={showPhoto} onError={showPhoto} />}
-      {photoShown && (
-        <>
-          <LinearGradient pointerEvents="none" colors={[mint.paperClear, mint.photoFadeMid, mint.photoFadeEnd]} locations={[0, .3, 1]} style={StyleSheet.absoluteFill} />
-          <Scrims topHeight="22%" bottom="none" />
-        </>
-      )}
+      {photoShown && <Wash reduced={reduced === true} />}
       {reading && photoShown && (
         <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { opacity: fade }]}>
           <Shimmer height={window.height} />
@@ -113,7 +116,7 @@ export function ResultScreen({ photoUri, startedAt, onPhotoShown, state: incomin
 
       {reading && photoShown && (
         <Animated.View style={[styles.pillSlot, { opacity: fade }]} pointerEvents="none">
-          <Glass style={[styles.pill, { maxWidth: window.width - 40 }]}>
+          <Glass style={[styles.pill, { width: Math.min(window.width - 40, PILL_CHROME + PILL_TEXT_WIDTH * PixelRatio.getFontScale()) }]}>
             <ActivityIndicator size="small" color="#FFFFFF" />
             <StatusLine startedAt={startedAt} still={reduced === true} />
           </Glass>
@@ -122,9 +125,7 @@ export function ResultScreen({ photoUri, startedAt, onPhotoShown, state: incomin
       {mascotOn && (
         <ReadingMascot
           height={readingMascotHeight(window.width)}
-          startedAt={startedAt}
-          exitAt={ending?.at ?? null}
-          outcome={ending?.outcome ?? 'pending'}
+          ending={ending}
           bottom={insets.bottom + 40}
           left={4}
         />
@@ -207,17 +208,16 @@ function HopCube({ mood, bottom, right }: { mood: Mood; bottom: number; right: n
   );
 }
 
-type Ending = { at: number; outcome: 'result' | 'error' };
-
 /**
  * Holds the reading screen a moment after the answer arrives, so the mascot can react before the sheet rises:
- * `ending` is when he starts (never before 0.6 s on screen), and `state` turns to the answer once the Aha has played
- * (or the glass is part way down on an error). Later updates (the lists arriving) pass straight through.
+ * `ending` is how he leaves (planEnding: never before 0.6 s on screen, after finishing his walk step), and `state`
+ * turns to the answer once the Aha has played (or the glass is part way down on an error). Later updates (the lists
+ * arriving) pass straight through.
  * Reduce Motion: the answer shows at once, as before.
  */
 function useReadingHandoff(incoming: ScanState, reduced: boolean, startedAt: number) {
   const [state, setState] = useState<ScanState>(incoming);
-  const [ending, setEnding] = useState<Ending | null>(null);
+  const [ending, setEnding] = useState<EndingPlan | null>(null);
   const [mascotOn, setMascotOn] = useState(incoming.status === 'reading');
   const shownRef = useRef(state);
   shownRef.current = state;
@@ -235,9 +235,9 @@ function useReadingHandoff(incoming: ScanState, reduced: boolean, startedAt: num
     }
     const now = performance.now();
     const outcome = outcomeOf(incoming) === 'result' ? 'result' : 'error';
-    const end = endingRef.current ?? { at: startedAt + exitAt(now - startedAt), outcome };
+    const end = endingRef.current ?? planEnding(earliestEnd(now - startedAt), outcome);
     if (!endingRef.current) setEnding(end);
-    const wait = reduced ? 0 : Math.max(0, end.at + SHEET_DELAY_MS[end.outcome] - now);
+    const wait = reduced ? 0 : Math.max(0, startedAt + sheetAt(end) - now);
     const timer = setTimeout(() => setState(incoming), wait);
     return () => clearTimeout(timer);
   }, [incoming, reduced, startedAt]);
@@ -269,6 +269,8 @@ function useFadeOut(on: boolean, reduced: boolean) {
 function StatusLine({ startedAt, still }: { startedAt: number; still: boolean }) {
   const [text, setText] = useState(() => readingStatus(performance.now() - startedAt));
   const opacity = useRef(new Animated.Value(1)).current;
+  // The first words are there in the pill's first frame (no empty pill); only later changes fade in.
+  const firstRun = useRef(true);
   useEffect(() => {
     const next = nextStatusAt(performance.now() - startedAt);
     if (next === null) return;
@@ -276,13 +278,49 @@ function StatusLine({ startedAt, still }: { startedAt: number; still: boolean })
     return () => clearTimeout(timer);
   }, [text, startedAt]);
   useEffect(() => {
-    if (still) { opacity.setValue(1); return; }
+    const first = firstRun.current;
+    firstRun.current = false;
+    if (still || first) { opacity.setValue(1); return; }
     opacity.setValue(0);
     const anim = Animated.timing(opacity, { toValue: 1, duration: 250, easing: Easing.out(Easing.quad), useNativeDriver: true });
     anim.start();
     return () => anim.stop();
   }, [text, still, opacity]);
-  return <Animated.Text style={[styles.pillText, { opacity }]}>{text}</Animated.Text>;
+  // One line for the short steps: Android measured "Reading the label" a little narrower than it drew it (the italic
+  // overhang), wrapped "label" onto a hidden second line and showed "Reading the" (Gopi's video, 7.7-8.9 s).
+  return (
+    <Animated.Text style={[styles.pillText, { opacity }]} numberOfLines={statusLines(text)} textBreakStrategy="simple">
+      {text}
+    </Animated.Text>
+  );
+}
+
+/**
+ * The mint wash and dark top band over the frozen photo. The photo itself shows at once; the wash fades in over it
+ * (WASH_FADE_MS), so the screen brightens smoothly from the live camera instead of jumping (Gopi's video: mean
+ * brightness 115 to 165 in one frame).
+ */
+function Wash({ reduced }: { reduced: boolean }) {
+  const opacity = useRef(new Animated.Value(reduced ? 1 : 0)).current;
+  useEffect(() => {
+    if (reduced) { opacity.setValue(1); return; }
+    const anim = Animated.timing(opacity, { toValue: 1, duration: WASH_FADE_MS, easing: Easing.out(Easing.quad), useNativeDriver: true });
+    anim.start();
+    return () => anim.stop();
+  }, [opacity, reduced]);
+  // It starts from the camera screen's own scrims (dark top, mint bottom), so the first photo frame looks like the
+  // last camera frame, and turns into the result wash.
+  return (
+    <>
+      <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { opacity: Animated.subtract(1, opacity) }]}>
+        <Scrims bottom="mint" />
+      </Animated.View>
+      <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { opacity }]}>
+        <LinearGradient pointerEvents="none" colors={[mint.paperClear, mint.photoFadeMid, mint.photoFadeEnd]} locations={[0, .3, 1]} style={StyleSheet.absoluteFill} />
+        <Scrims topHeight="22%" bottom="none" />
+      </Animated.View>
+    </>
+  );
 }
 
 /** A soft band of light sweeping down the frozen photo, like the label is being read. */
@@ -315,8 +353,8 @@ const styles = StyleSheet.create({
   // minHeight (was height): the long-wait line wraps onto a second line.
   // A margin, not `gap`: on Android the text was measured without the gap and then laid out 12 pt narrower, so
   // "Reading the label" wrapped and its second line was clipped to "Reading the" (Gopi's video, 8.68-9.83 s).
-  pill: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 22, paddingVertical: 15, minHeight: 54, borderRadius: 27 },
-  pillText: { flexShrink: 1, marginLeft: 12, fontFamily: fonts.serifMedium, fontSize: 19, lineHeight: 24, color: colors.text },
+  pill: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 22, paddingVertical: 15, minHeight: 54, borderRadius: 27 },
+  pillText: { flexShrink: 1, marginLeft: 12, paddingRight: 4, fontFamily: fonts.serifMedium, fontSize: 19, lineHeight: 24, color: colors.text },
   errorTitle: { flexShrink: 1, fontFamily: fonts.black, fontSize: 42, lineHeight: 48, color: mint.ink, letterSpacing: -1.5 },
   errorHero: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
   errorRule: { height: 1, backgroundColor: mint.ink, marginTop: 16, marginBottom: 10 },

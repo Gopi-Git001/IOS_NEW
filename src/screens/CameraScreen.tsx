@@ -21,6 +21,8 @@ import { autoCaptureOn } from '../lib/autoCaptureGate';
 const HINT = 'Fit the ingredient list in the panel';
 const NO_FLASH = 'Flash not available on this camera';
 const NO_FLASH_MS = 3000;
+/** Longer than the result screen waits for the photo to draw (PHOTO_WAIT_MS there). */
+const HANDOFF_WAIT_MS = 4000;
 
 /**
  * `active` is false while a result covers this screen: it stays mounted so the camera can keep running.
@@ -52,6 +54,20 @@ export function CameraScreen({ active, onShutter, onCapture, onCaptureFailed, on
   const [noFlash, setNoFlash] = useState(false);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  // After a good shot the frame, hint and footer stay hidden until the result screen has taken over (the camera goes
+  // inactive) and come back with the camera. Clearing them as soon as the photo was taken showed them again for
+  // 100-170 ms before the photo appeared (Gopi's video, 7.52-7.64 s).
+  const [handing, setHanding] = useState(false);
+  const handedOff = useRef(false);
+  useEffect(() => {
+    if (!handing) return;
+    if (!active) { handedOff.current = true; return; }
+    const done = () => { handedOff.current = false; setHanding(false); setBusy(false); };
+    if (handedOff.current) { done(); return; }
+    // The hand-off never came (the result screen didn't open): don't leave the camera without its controls.
+    const timer = setTimeout(done, HANDOFF_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [active, handing]);
 
   useEffect(() => {
     if (!noFlash) return;
@@ -105,14 +121,15 @@ export function CameraScreen({ active, onShutter, onCapture, onCaptureFailed, on
       // After the shot, so the buzz can't shake the phone while the photo is taken.
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       setTorch(false);
+      shooting.current = false;
+      setHanding(true);
       onCapture(photo);
     } catch (e) {
+      shooting.current = false;
+      setBusy(false);
       onCaptureFailed();
       if (e instanceof BlurryPhotoError) notify('Photo is blurry', 'Hold the phone steady and tap again.');
       else notify('Could not take photo', 'Please try again.');
-    } finally {
-      shooting.current = false;
-      setBusy(false);
     }
   };
 
