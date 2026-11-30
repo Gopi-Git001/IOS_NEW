@@ -8,11 +8,11 @@ import {
 } from './readingTimeline';
 import { combine } from './combine';
 
-test('20 fps: the reference video a little slower (0.83x), every frame of it, each real', () => {
-  assert.equal(READING_FPS, 20);
-  assert.equal(FRAME_MS, 50);
-  // 50 ms = exactly 3 refreshes at 60 Hz and 6 at 120 Hz (24 fps alternated 2 and 3).
-  assert.equal((FRAME_MS * 60) / 1000, 3);
+test('24 fps: the reference video at its own speed, every frame of it, each real', () => {
+  assert.equal(READING_FPS, 24);
+  assert.equal(FRAME_MS, 1000 / 24);
+  // A 60 Hz sample is 0.4 frame: samples fall at 5 phases, and the clock starts half a phase in.
+  assert.equal(CLOCK_OFFSET, 0.1);
   // The sheets hold video frames 0..144 in order, each once.
   let next = 0;
   for (const { sheet, first } of PARTS) {
@@ -117,7 +117,7 @@ function androidSamples(count: number) {
   return Array.from({ length: count }, (_, k) => from + (k / numFrames) * (to - from));
 }
 
-test('Android 60 fps samples of the clock: every frame shows, in order, for exactly 3 samples (50 ms)', () => {
+test('Android 60 fps samples of the clock: every frame shows, in order, for 2 or 3 samples in turn (33 / 50 ms)', () => {
   const samples = androidSamples(60 * 60);
   const held = new Map<number, number>();
   let last = 0;
@@ -129,17 +129,23 @@ test('Android 60 fps samples of the clock: every frame shows, in order, for exac
     held.set(last, (held.get(last) ?? 0) + 1);
   }
   const counts = [...held.values()].slice(0, -1);
-  assert.ok(counts.every((c) => c === 3), `holds ${[...new Set(counts)]}`);
-  // 120 Hz: the driver shows the nearest 60 fps sample on each refresh, so every frame holds 6 refreshes.
+  assert.ok(counts.every((c) => c === 2 || c === 3), `holds ${[...new Set(counts)]}`);
+  // Never two short or three long holds in a row: 3, 2, 3, 2 ... (5 samples per 2 frames).
+  for (let i = 0; i + 1 < counts.length; i++) assert.equal(counts[i] + counts[i + 1], 5);
+  const mean = counts.reduce((a, b) => a + b, 0) / counts.length;
+  assert.ok(Math.abs(mean * (1000 / 60) - FRAME_MS) < 0.05, `mean hold ${mean * (1000 / 60)} ms`);
+  // 120 Hz: the driver's samples stay at 60 fps, each on 2 refreshes, so frames hold 4 or 6 refreshes (5 on average).
   const at120 = new Map<number, number>();
   for (let r = 0; r < 120 * 30; r++) {
-    const f = Math.round(frameIndex(samples[Math.round((r * (1000 / 120)) / (1000 / 60))]));
+    const f = Math.round(frameIndex(samples[Math.floor(r / 2)]));
     at120.set(f, (at120.get(f) ?? 0) + 1);
   }
-  assert.ok([...at120.values()].slice(1, -1).every((c) => c === 6));
+  const c120 = [...at120.values()].slice(1, -1);
+  assert.ok(c120.every((c) => c === 4 || c === 6), `holds ${[...new Set(c120)]}`);
+  assert.ok(Math.abs(c120.reduce((a, b) => a + b, 0) / c120.length - 5) < 0.01);
 });
 
-test('Android replay: every 60 fps sample of every ending shows exactly one whole real frame, each for 3 samples', () => {
+test('Android replay: every 60 fps sample of every ending shows exactly one whole real frame, each for 2 or 3 samples', () => {
   const samples = androidSamples(60 * 20);
   for (const plan of ALL_PLANS.filter((_, i) => i % 3 === 0)) {
     const v = endingValues(plan);
@@ -156,7 +162,7 @@ test('Android replay: every 60 fps sample of every ending shows exactly one whol
       assert.equal(frame, shownAt(Math.round(f), plan));
       if (frame === prev) run++;
       else {
-        if (prev >= 0) assert.equal(run, 3, `frame ${prev} held ${run} samples`);
+        if (prev >= 0) assert.ok(run === 2 || run === 3, `frame ${prev} held ${run} samples`);
         prev = frame;
         run = 1;
       }

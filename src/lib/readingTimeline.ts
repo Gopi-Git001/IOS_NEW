@@ -16,14 +16,16 @@
 //   No verdict or any error: he stays at 121, peering, puzzled, and the sheet rises.
 //   Still no answer at 121: he holds the peer, rocking gently through its last frames (121 back to 110 and forward
 //   again: the only part of the video still enough to play both ways) until it comes.
-// 20 fps, 0.83x the video's speed: each frame then shows for exactly 3 refreshes at 60 Hz (6 at 120 Hz). 24 fps
-// alternates 2 and 3 (33 and 50 ms), an uneven beat that reads as judder.
+// 24 fps, the video's own speed (step 20 played it at 20 fps, 0.83x; Gopi asked for a little faster). No rate
+// between 20 and 30 fps divides a 60 Hz refresh evenly, and 30 would be faster than the original, so each frame
+// shows for 2 or 3 refreshes in turn (33 / 50 ms, like film on TV; Android's native driver steps at 60 Hz even on a
+// 120 Hz screen). Every frame is real and plays in order, so this is the only unevenness.
 // Reduce Motion: one still frame of the walk.
 //
 // Everything runs off ONE clock counting frames from the shutter, on the UI thread (native driver). When the answer
 // arrives JS works out the ending a little ahead of the clock and hands it over, so no frame is ever cut short.
 
-export const READING_FPS = 20;
+export const READING_FPS = 24;
 export const FRAME_MS = 1000 / READING_FPS;
 export const VIDEO_FRAMES = 145;
 /** The last frame of the peer, just before the Aha. */
@@ -39,12 +41,18 @@ export const REST_FRAMES = 2;
 export const STILL_FRAME = 31;
 /** The clock runs this many frames (2 minutes; every scan gives up long before). */
 export const CLOCK_FRAMES = 120 * READING_FPS;
+const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
 /**
- * The clock starts half a 60 Hz sample (1/6 frame) in, so its whole frame changes half a refresh away from any sample:
- * Android's native driver precomputes 60 fps samples whose sums drift by 1e-14, which on an exact boundary could floor
- * to the frame before and show one pose for 2 refreshes and the next for 4.
+ * Where Android's 60 fps samples fall within a frame: every 1/SAMPLE_PHASES of a frame (24 fps: a sample is 0.4 frame,
+ * so 0, 0.4, 0.8, 0.2, 0.6).
  */
-export const CLOCK_OFFSET = 1 / 6;
+export const SAMPLE_PHASES = 60 / gcd(60, READING_FPS);
+/**
+ * The clock starts half a phase in (24 fps: 0.1 frame), so its whole frame changes as far as possible from any sample:
+ * Android's native driver precomputes 60 fps samples whose sums drift by 1e-14, which on an exact boundary could floor
+ * to the frame before and hold one pose a sample short and the next a sample long.
+ */
+export const CLOCK_OFFSET = 1 / (2 * SAMPLE_PHASES);
 /** JS hands the ending to the UI thread this many frames ahead of the clock, so it always arrives in time. */
 export const LEAD_FRAMES = 2;
 
