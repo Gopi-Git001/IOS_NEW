@@ -29,6 +29,7 @@ import { isConfigured, supabase } from './src/lib/supabase';
 import { placeholderResults } from './src/placeholderResults';
 import { CameraScreen } from './src/screens/CameraScreen';
 import { ResultScreen, type ScanState } from './src/screens/ResultScreen';
+import { ReadingMascotPreload } from './src/components/ReadingMascot';
 import type { Sheet } from './src/components/Chrome';
 import { syncProfile } from './src/lib/account';
 import { MenuScreen } from './src/screens/MenuScreen';
@@ -45,7 +46,8 @@ const demoScan = () =>
     setTimeout(() => resolve(placeholderResults[demoCount++ % placeholderResults.length]), 1600),
   );
 
-type Scan = { photoUri: string; state: ScanState };
+/** One scan, from the shutter tap: `photoUri` is null while the camera is still taking the photo. */
+type Scan = { id: number; startedAt: number; photoUri: string | null; photoShown: boolean; state: ScanState };
 
 const verdictHaptic: Record<Verdict, Haptics.NotificationFeedbackType> = {
   CLEAN: Haptics.NotificationFeedbackType.Success,
@@ -77,6 +79,8 @@ export default function App() {
   const [prompt, setPrompt] = useState(false);
   const [signInOpen, setSignInOpen] = useState(false);
   const capturing = useRef(false);
+  // The scan the last shutter tap started, until its photo arrives.
+  const pendingShot = useRef<number | null>(null);
   const guest = isGuestUser(session?.user);
   const trialVisitor = Boolean(trial && (!session || guest));
 
@@ -128,13 +132,35 @@ export default function App() {
     if (userId) syncProfile();
   }, [userId]);
 
-  const handleCapture = async (photo: Photo) => {
-    if (capturing.current) return;
-    if (trialVisitor && (trialUnavailable || quota?.remaining === 0)) { setPrompt(true); return; }
+  // The shutter tap: the reading screen (and its mascot) starts now, while the camera is still taking the photo.
+  const handleShutter = () => {
+    if (capturing.current) return false;
+    if (trialVisitor && (trialUnavailable || quota?.remaining === 0)) { setPrompt(true); return false; }
     capturing.current = true;
-    const photoUri = photo.uri;
     const id = ++scanId.current;
-    setScan({ photoUri, state: { status: 'reading' } });
+    pendingShot.current = id;
+    setScan({ id, startedAt: performance.now(), photoUri: null, photoShown: false, state: { status: 'reading' } });
+    return true;
+  };
+
+  // No photo after all (the camera failed, or the web camera found it too blurry): back to the scanner.
+  const handleCaptureFailed = () => {
+    const id = pendingShot.current;
+    pendingShot.current = null;
+    if (id === null || id !== scanId.current) return;
+    capturing.current = false;
+    scanId.current++;
+    setScan(null);
+  };
+
+  const handleCapture = async (photo: Photo) => {
+    const id = pendingShot.current;
+    pendingShot.current = null;
+    // Ignore a photo for a scan that was left before it arrived (a link back to the scanner).
+    if (id === null || id !== scanId.current) return;
+    const photoUri = photo.uri;
+    const update = (change: Partial<Scan>) => setScan((s) => (s && s.id === id ? { ...s, ...change } : s));
+    update({ photoUri });
     let buzzed = false;
     let recorded = false;
     // Also runs after user-initiated lists retries, which reserve another paid reader call.
@@ -148,7 +174,7 @@ export default function App() {
     // Ignore anything that arrives after the user already left this scan.
     const show = (state: ScanState) => {
       if (id !== scanId.current) return;
-      setScan({ photoUri, state });
+      update({ state });
       if (state.status === 'error') {
         noteScan({ error: state.message });
         markScanPainted('error_on_screen');
@@ -264,19 +290,24 @@ export default function App() {
       {/* Dark icons on the Website Mint screens (sign-in, Profile, Menu); light over the camera and result. */}
       <StatusBar style={mustSignIn || sheet !== null ? 'dark' : 'light'} />
       <View style={{ flex: 1, backgroundColor: colors.background }}>
+        <ReadingMascotPreload />
         {ready &&
           (mustSignIn ? (
             <SignInScreen onBack={trialVisitor ? () => setSignInOpen(false) : undefined} />
           ) : (
             <>
               {/* Stays mounted under the result so the camera stream survives "Scan another". */}
-              <CameraScreen active={!scan && sheet === null && !prompt} onCapture={handleCapture} onOpenSheet={openSheet} tagline={tagline}
+              {/* Stays live under the reading screen until the frozen photo has drawn, so there is no blank frame. */}
+              <CameraScreen active={(!scan || !scan.photoShown) && sheet === null && !prompt} onShutter={handleShutter} onCapture={handleCapture} onCaptureFailed={handleCaptureFailed} onOpenSheet={openSheet} tagline={tagline}
                 freeScans={trialVisitor && !trialUnavailable ? (session ? quota?.remaining : trial?.remaining) : undefined}
                 onSignIn={trialVisitor ? () => setSignInOpen(true) : undefined} />
               {scan && (
                 <View style={StyleSheet.absoluteFill}>
                   <ResultScreen
+                    key={scan.id}
                     photoUri={scan.photoUri}
+                    startedAt={scan.startedAt}
+                    onPhotoShown={() => setScan((s) => (s && s.id === scan.id ? { ...s, photoShown: true } : s))}
                     state={shownState ?? scan.state}
                     onScanAnother={handleScanAnother}
                     onOpenSheet={openSheet}

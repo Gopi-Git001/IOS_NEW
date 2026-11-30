@@ -1,118 +1,179 @@
-// Phones (Expo Go and native builds): the mascot while the label is being read, from Gopi's reference video.
-// Three animated WebP clips (assets/reading/) are decoded a frame at a time with React Native Skia's
-// AnimatedImage (decodeNextFrame), stepped on requestAnimationFrame like CrystalSwarmSkia.tsx, so no
-// Reanimated is needed. Which frame to show comes from lib/readingTimeline.ts (shared with the web version).
-// Decoration only: hidden from screen readers, never takes a tap, pauses in the background, and shows one still
-// frame when the phone asks for reduced motion.
-import { Canvas, Image as SkiaImage, Skia, useData, useImage, type SkAnimatedImage, type SkData, type SkImage } from '@shopify/react-native-skia';
-import { useEffect, useRef, useState } from 'react';
-import { AppState, StyleSheet, View } from 'react-native';
-import { type Layer, mascotLayers } from '../lib/readingTimeline';
+// The mascot while the label is being read, from Gopi's reference video (see lib/readingTimeline.ts for the frames).
+// Plain sprite sheets moved by the built-in Animated on the native driver: once started, every frame is stepped on
+// the UI thread, so resizing and uploading the photo on the JS thread can't stall him. Both sheets are decoded ahead
+// of time by ReadingMascotPreload (mounted at app start), so he shows on the first frame after the shutter.
+// Decoration only: hidden from screen readers, never takes a tap; Reduce Motion shows one still frame.
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AccessibilityInfo, Animated, Easing, Image, Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
+import {
+  AHA_FRAMES, AHA_SHEET, DISSOLVE_MS, FRAME_MS, FRAME_SIZE, INTRO_FRAMES, LOOP_FRAMES, lowerFrom, type Outcome, SEARCH_SHEET,
+  type SpriteSheet, STILL_FRAME, stepTable, WALK_SHIFT, cellOffset,
+} from '../lib/readingTimeline';
 import { mint } from '../theme';
-import { useReducedMotionSetting } from './CrystalVerdict';
-import { READING_ASPECT, type ReadingMascotProps } from './readingMascotShared';
+import { characterSize } from './Character';
 
-const sources = {
-  intro: require('../../assets/reading/reading-intro.webp'),
-  loop: require('../../assets/reading/reading-loop.webp'),
-  outro: require('../../assets/reading/reading-outro.webp'),
-  still: require('../../assets/reading/reading-still-reading.webp'),
-};
+const SEARCH = require('../../assets/reading/reading-search.webp');
+const AHA = require('../../assets/reading/reading-aha.webp');
+const useNativeDriver = Platform.OS !== 'web';
+const EDGE = 1e-6;
 
-/** Plays one clip forward a frame at a time; going back restarts it (the intro keeps its frames for playing backwards). */
-class ClipPlayer {
-  private anim: SkAnimatedImage | null = null;
-  private at = 0;
-  private kept: SkImage[] = [];
-  constructor(private data: SkData, private keep: boolean) {}
-  frame(i: number): SkImage | null {
-    if (this.keep && this.kept[i]) return this.kept[i];
-    if (!this.anim || i < this.at) {
-      this.anim = Skia.AnimatedImage.MakeAnimatedImageFromEncoded(this.data);
-      this.at = 0;
-      if (this.keep) this.remember();
-    }
-    while (this.anim && this.at < i) {
-      if (this.anim.decodeNextFrame() < 0) break;
-      this.at++;
-      if (this.keep) this.remember();
-    }
-    return this.anim?.getCurrentFrame() ?? null;
-  }
-  private remember() {
-    const img = this.anim?.getCurrentFrame();
-    if (img) this.kept[this.at] = img;
-  }
+/** Same size on every screen as the old cube box, a little taller for his raised arm in the Aha. */
+export const readingMascotHeight = (screenWidth: number) => characterSize(screenWidth) * 1.094;
+
+// Read once at start-up, so the first frame after the shutter already knows (the hook in CrystalVerdict answers a
+// moment later, which would hold the animation back).
+let reduceMotion: boolean | null = null;
+AccessibilityInfo.isReduceMotionEnabled().then((v) => (reduceMotion = v)).catch(() => {});
+AccessibilityInfo.addEventListener('reduceMotionChanged', (v) => (reduceMotion = v));
+function useReduceMotionNow() {
+  const [reduced, setReduced] = useState(reduceMotion === true);
+  useEffect(() => {
+    if (reduceMotion !== null) setReduced(reduceMotion);
+    else AccessibilityInfo.isReduceMotionEnabled().then(setReduced).catch(() => {});
+    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduced);
+    return () => sub.remove();
+  }, []);
+  return reduced;
 }
 
-type Drawn = { image: SkImage; opacity: number }[];
+export type ReadingMascotProps = {
+  /** Height in points; the width follows the frames' shape (270 x 340). */
+  height: number;
+  /** performance.now() at the shutter. */
+  startedAt: number;
+  /** performance.now() when the ending starts (see exitAt in readingTimeline), or null while waiting. */
+  exitAt: number | null;
+  outcome: Outcome;
+  bottom: number;
+  left: number;
+};
 
 export function ReadingMascot({ height, startedAt, exitAt, outcome, bottom, left }: ReadingMascotProps) {
-  const reduced = useReducedMotionSetting();
-  const width = height * READING_ASPECT;
-  const intro = useData(sources.intro);
-  const loop = useData(sources.loop);
-  const outro = useData(sources.outro);
-  const still = useImage(sources.still);
-  const [drawn, setDrawn] = useState<Drawn>([]);
-  const timing = useRef({ startedAt, exitAt, outcome });
-  timing.current = { startedAt, exitAt, outcome };
+  const reduced = useReduceMotionNow();
+  const scale = height / FRAME_SIZE[1];
+  const width = FRAME_SIZE[0] * scale;
+  // One set of clocks per mount (a new scan mounts a new mascot), all in frames.
+  const [clock] = useState(() => ({
+    intro: new Animated.Value(0),
+    walk: new Animated.Value(0),
+    aha: new Animated.Value(0),
+    lower: new Animated.Value(0),
+    // 0 → 1 as the ending dissolves in; the search layer fades out by the same amount.
+    showAha: new Animated.Value(0),
+    showLower: new Animated.Value(0),
+  }));
+  const ending = useRef<Outcome>('pending');
 
+  // The intro and the walk start together; the walk is shifted so it's on its first frame as the intro ends.
   useEffect(() => {
-    if (reduced !== false || !intro || !loop || !outro) return;
-    const players = { intro: new ClipPlayer(intro, true), loop: new ClipPlayer(loop, false), outro: new ClipPlayer(outro, false) };
-    const imageFor = (l: Layer) => players[l.clip === 'reverse' ? 'intro' : l.clip].frame(l.frame);
-    let raf = 0;
-    let running = false;
-    let shown = '';
-    const frame = () => {
-      if (!running) return;
-      const { startedAt: s, exitAt: e, outcome: o } = timing.current;
-      const layers = mascotLayers(performance.now() - s, e === null ? null : e - s, o);
-      const key = layers.map((l) => `${l.clip}${l.frame}:${l.opacity.toFixed(2)}`).join('|');
-      if (key !== shown) {
-        shown = key;
-        const next: Drawn = [];
-        for (const l of layers) {
-          const image = imageFor(l);
-          if (image) next.push({ image, opacity: l.opacity });
-        }
-        if (next.length) setDrawn(next);
-      }
-      raf = requestAnimationFrame(frame);
-    };
-    const start = () => {
-      if (running) return;
-      running = true;
-      raf = requestAnimationFrame(frame);
-    };
-    const stop = () => {
-      running = false;
-      cancelAnimationFrame(raf);
-    };
-    if (AppState.currentState === 'active') start();
-    const sub = AppState.addEventListener('change', (s) => (s === 'active' ? start() : stop()));
+    if (reduced) return;
+    const intro = Animated.timing(clock.intro, { toValue: INTRO_FRAMES, duration: INTRO_FRAMES * FRAME_MS, easing: Easing.linear, useNativeDriver });
+    const walk = Animated.loop(Animated.timing(clock.walk, { toValue: LOOP_FRAMES, duration: LOOP_FRAMES * FRAME_MS, easing: Easing.linear, useNativeDriver }));
+    intro.start();
+    walk.start();
     return () => {
-      stop();
-      sub.remove();
+      intro.stop();
+      walk.stop();
     };
-  }, [reduced, intro, loop, outro]);
+  }, [clock, reduced]);
 
-  const images: Drawn = reduced ? (still ? [{ image: still, opacity: 1 }] : []) : drawn;
+  // The ending, once: the Aha for a verdict, the glass lowered for anything else.
+  useEffect(() => {
+    if (reduced || outcome === 'pending' || exitAt === null || ending.current !== 'pending') return;
+    const wait = Math.max(0, exitAt - performance.now());
+    let anim: Animated.CompositeAnimation | null = null;
+    const timer = setTimeout(() => {
+      ending.current = outcome;
+      const fadeIn = (v: Animated.Value) => Animated.timing(v, { toValue: 1, duration: DISSOLVE_MS, easing: Easing.linear, useNativeDriver });
+      if (outcome === 'result') {
+        anim = Animated.parallel([fadeIn(clock.showAha), Animated.timing(clock.aha, { toValue: AHA_FRAMES, duration: AHA_FRAMES * FRAME_MS, easing: Easing.linear, useNativeDriver })]);
+      } else {
+        const from = lowerFrom(exitAt - startedAt);
+        clock.lower.setValue(from + 1 - EDGE);
+        anim = Animated.parallel([fadeIn(clock.showLower), Animated.timing(clock.lower, { toValue: 0, duration: (from + 1) * FRAME_MS, easing: Easing.linear, useNativeDriver })]);
+      }
+      anim.start();
+    }, wait);
+    return () => {
+      clearTimeout(timer);
+      anim?.stop();
+    };
+  }, [clock, reduced, outcome, exitAt, startedAt]);
+
+  const layers = useMemo(() => {
+    // Search-sheet frame: the intro clock, then (once it reaches the end) the shifted walk.
+    const done = clock.intro.interpolate({ inputRange: [INTRO_FRAMES - EDGE, INTRO_FRAMES], outputRange: [0, 1], extrapolate: 'clamp' });
+    const phase = Animated.modulo(Animated.add(clock.walk, WALK_SHIFT), LOOP_FRAMES);
+    const search = Animated.add(clock.intro, Animated.multiply(done, Animated.subtract(Animated.add(phase, INTRO_FRAMES), clock.intro)));
+    const searchOpacity = Animated.subtract(1, Animated.add(clock.showAha, clock.showLower));
+    return { search, searchOpacity };
+  }, [clock]);
+
   return (
     <View style={[styles.box, { width, height, bottom, left }]} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
       <View style={[styles.shadow, { width: width * 0.5, left: width * 0.26, bottom: height * 0.012 }]} />
-      <Canvas style={{ width, height }}>
-        {images.map((d, i) => (
-          <SkiaImage key={i} image={d.image} x={0} y={0} width={width} height={height} fit="contain" opacity={d.opacity} />
-        ))}
-      </Canvas>
+      {reduced ? (
+        <Still sheet={SEARCH_SHEET} source={SEARCH} scale={scale} frame={STILL_FRAME} />
+      ) : (
+        <>
+          <Layer sheet={SEARCH_SHEET} source={SEARCH} scale={scale} frame={layers.search} opacity={layers.searchOpacity} />
+          {/* Mounted from the start (invisible) so the ending's first frame is already decoded and on the view. */}
+          <Layer sheet={AHA_SHEET} source={AHA} scale={scale} frame={clock.aha} opacity={clock.showAha} />
+          <Layer sheet={SEARCH_SHEET} source={SEARCH} scale={scale} frame={clock.lower} opacity={clock.showLower} frames={INTRO_FRAMES} />
+        </>
+      )}
+    </View>
+  );
+}
+
+type Clock = Animated.Value | Animated.AnimatedAddition;
+type LayerProps = { sheet: SpriteSheet; source: number; scale: number; opacity: Clock | Animated.AnimatedSubtraction; frame: Clock; frames?: number };
+
+/** A window onto one cell of a sprite sheet; the sheet slides behind it in whole-cell steps. */
+function Layer({ sheet, source, scale, frame, opacity, frames }: LayerProps) {
+  const [x, y] = useMemo(() => {
+    // AnimatedAddition and Animated.Value interpolate the same way; their typings just differ.
+    const f = frame as Animated.Value;
+    return [f.interpolate(stepTable(sheet, 'x', scale, frames)), f.interpolate(stepTable(sheet, 'y', scale, frames))];
+  }, [frame, sheet, scale, frames]);
+  return (
+    <Animated.View style={[styles.window, windowStyle(sheet, scale), { opacity }]}>
+      <Animated.Image source={source} resizeMethod="scale" fadeDuration={0} style={[sheetStyle(sheet, scale), { transform: [{ translateX: x }, { translateY: y }] }]} />
+    </Animated.View>
+  );
+}
+
+function Still({ sheet, source, scale, frame }: { sheet: SpriteSheet; source: number; scale: number; frame: number }) {
+  const { x, y } = cellOffset(sheet, frame);
+  return (
+    <View style={[styles.window, windowStyle(sheet, scale)]}>
+      <Image source={source} resizeMethod="scale" fadeDuration={0} style={[sheetStyle(sheet, scale), { transform: [{ translateX: x * scale }, { translateY: y * scale }] }]} />
+    </View>
+  );
+}
+
+const windowStyle = ({ box }: SpriteSheet, s: number) => ({ left: box[0] * s, top: box[1] * s, width: (box[2] - box[0]) * s, height: (box[3] - box[1]) * s });
+const sheetStyle = ({ size }: SpriteSheet, s: number) => ({ width: size[0] * s, height: size[1] * s });
+
+/**
+ * Both sheets at the size the mascot draws them, invisible. Mounted from app start so they are fetched and decoded
+ * (and stay in the image cache) before the first shutter tap. About 13.6 MB of decoded bitmaps.
+ */
+export function ReadingMascotPreload() {
+  const { width } = useWindowDimensions();
+  const scale = readingMascotHeight(width) / FRAME_SIZE[1];
+  return (
+    <View style={styles.preload} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
+      <Image source={SEARCH} resizeMethod="scale" fadeDuration={0} style={sheetStyle(SEARCH_SHEET, scale)} />
+      <Image source={AHA} resizeMethod="scale" fadeDuration={0} style={sheetStyle(AHA_SHEET, scale)} />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   box: { position: 'absolute' },
+  window: { position: 'absolute', overflow: 'hidden' },
+  preload: { position: 'absolute', left: 0, top: 0, width: 1, height: 1, overflow: 'hidden', opacity: 0 },
   // Soft contact shadow under the shoes, like the Character's.
   shadow: { position: 'absolute', height: 10, borderRadius: 5, backgroundColor: mint.shadowStrong, boxShadow: `0px 0px 8px 2px ${mint.shadowStrong}` },
 });

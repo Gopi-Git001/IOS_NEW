@@ -22,10 +22,22 @@ const HINT = 'Fit the ingredient list in the panel';
 const NO_FLASH = 'Flash not available on this camera';
 const NO_FLASH_MS = 3000;
 
-/** `active` is false while a result covers this screen: it stays mounted so the camera can keep running. */
-type Props = { active: boolean; onCapture: (photo: Photo) => void; onOpenSheet: (sheet: Sheet) => void; tagline?: string; freeScans?: number; onSignIn?: () => void };
+/**
+ * `active` is false while a result covers this screen: it stays mounted so the camera can keep running.
+ * `onShutter` runs on the tap, before the photo is taken (false: don't take it); then `onCapture` or `onCaptureFailed`.
+ */
+type Props = {
+  active: boolean;
+  onShutter: () => boolean;
+  onCapture: (photo: Photo) => void;
+  onCaptureFailed: () => void;
+  onOpenSheet: (sheet: Sheet) => void;
+  tagline?: string;
+  freeScans?: number;
+  onSignIn?: () => void;
+};
 
-export function CameraScreen({ active, onCapture, onOpenSheet, tagline, freeScans, onSignIn }: Props) {
+export function CameraScreen({ active, onShutter, onCapture, onCaptureFailed, onOpenSheet, tagline, freeScans, onSignIn }: Props) {
   const prefs = usePrefs();
   const shooting = useRef(false);
   useEffect(() => { if (active) warmScan(); }, [active]);
@@ -81,9 +93,10 @@ export function CameraScreen({ active, onCapture, onOpenSheet, tagline, freeScan
   const shoot = async () => {
     const standIn = testPhoto();
     if (shooting.current || busy || !active || (!standIn && (!camera.current || !ready))) return;
+    startScanTiming();
+    if (!onShutter()) return;
     shooting.current = true;
     setBusy(true);
-    startScanTiming();
     try {
       const photo = standIn ?? (await camera.current!.capture());
       markScan('captured');
@@ -94,6 +107,7 @@ export function CameraScreen({ active, onCapture, onOpenSheet, tagline, freeScan
       setTorch(false);
       onCapture(photo);
     } catch (e) {
+      onCaptureFailed();
       if (e instanceof BlurryPhotoError) notify('Photo is blurry', 'Hold the phone steady and tap again.');
       else notify('Could not take photo', 'Please try again.');
     } finally {

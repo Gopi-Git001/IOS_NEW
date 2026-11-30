@@ -1,42 +1,43 @@
-// The "Reading the label" mascot: which frame of which clip to show at a given moment, and when the result
-// sheet may rise. Pure maths, so phones (ReadingMascot.tsx) and the web (ReadingMascot.web.tsx) agree, and it's
-// unit-tested (readingTimeline.test.ts).
+// The "Reading the label" mascot: its frames, where each one sits in the sprite sheets, and when the result sheet
+// may rise. Pure maths, so it's unit-tested (readingTimeline.test.ts) and ReadingMascot.tsx only wires it to Animated.
 //
-// The clips are cut from Gopi's reference video (24 fps), keyed with rembg (https://github.com/danielgatis/rembg):
-//   intro  = video frames 0-22    he lifts the magnifying glass to his eye (plays once)
-//   loop   = video frames 23-83   the bouncy search walk, repeated until the answer comes. The video has no
-//            seamless loop, so its first 8 frames are an optical-flow morph of frames 84-91 into 23-30
-//            (OpenCV Farneback flow, https://docs.opencv.org/4.x/dc/d6b/group__video__track.html)
-//   outro  = video frames 122-144 the "Aha!": glass swings down, finger points up (pose reached at frame 133)
-// An error plays the intro backwards (he lowers the glass) instead of the Aha. Reduce Motion: one still frame (30).
+// The frames are cut from Gopi's reference video (24 fps) and keyed with rembg (https://github.com/danielgatis/rembg).
+// They play at 12 fps (every other video frame, "on twos"), packed into two sprite sheets in assets/reading/:
+//   reading-search.webp  frames 0-11  the intro: he lifts the magnifying glass to his eye (video 0-22, plays once)
+//                        frames 12-41 the search walk, repeated until the answer comes (video 23-81). The video has
+//                        no seamless loop, so the walk's first 4 frames morph video 83-89 into 23-29 (OpenCV
+//                        Farneback optical flow, https://docs.opencv.org/4.x/dc/d6b/group__video__track.html)
+//   reading-aha.webp     frames 0-11  the "Aha!": glass swings down, finger points up (video 122-144)
+// No verdict (or any error) plays the intro backwards instead (he lowers the glass): never the triumphant Aha.
+// Reduce Motion: one still frame of the walk.
 
-export const READING_FPS = 24;
-export const INTRO_FRAMES = 23;
-export const LOOP_FRAMES = 61;
-export const OUTRO_FRAMES = 23;
-/** Outro frame where the Aha pose is reached (video frame 133). */
-export const AHA_FRAME = 11;
-/** Cross-dissolve from wherever he is into the outro (or the reversed intro). */
-export const DISSOLVE_MS = (4 / READING_FPS) * 1000;
+export const READING_FPS = 12;
+export const FRAME_MS = 1000 / READING_FPS;
+export const INTRO_FRAMES = 12;
+export const LOOP_FRAMES = 30;
+export const AHA_FRAMES = 12;
+/** Aha frame where the finger is up (video frame 132). */
+export const AHA_FRAME = 5;
+/** Search-sheet frame shown under Reduce Motion (the walk, glass at his eye). */
+export const STILL_FRAME = INTRO_FRAMES + 4;
+/** Cross-dissolve from wherever he is into the Aha (or the lowered glass). */
+export const DISSOLVE_MS = 2 * FRAME_MS;
 /** The reading screen never just flashes: a very fast answer still shows the mascot this long. */
 export const MIN_SHOW_MS = 600;
-/** After the answer: the sheet rises once the Aha pose is reached (a result) or the glass is part way down (error). */
-export const SHEET_DELAY_MS = { result: Math.round((AHA_FRAME / READING_FPS) * 1000), error: 500 } as const;
+/** After the ending starts: the sheet rises once the Aha pose is reached (a result) or the glass is part way down. */
+export const SHEET_DELAY_MS = { result: Math.round(AHA_FRAME * FRAME_MS), error: 500 } as const;
 
 export type Outcome = 'pending' | 'result' | 'error';
-export type Clip = 'intro' | 'loop' | 'outro' | 'reverse';
-/** One image to draw. `reverse` is an intro frame shown while the intro plays backwards. */
-export type Layer = { clip: Clip; frame: number; opacity: number };
 
-const frameAt = (ms: number) => Math.max(0, Math.floor((ms * READING_FPS) / 1000));
-
-/** The intro, then the search loop forever. */
-function searching(ms: number): Layer {
-  const f = frameAt(ms);
-  return f < INTRO_FRAMES ? { clip: 'intro', frame: f, opacity: 1 } : { clip: 'loop', frame: (f - INTRO_FRAMES) % LOOP_FRAMES, opacity: 1 };
+/**
+ * Which ending a scan state gets. Only a verdict earns the Aha; "No verdict", network errors and timeouts all
+ * arrive as `error` and get the gentle exit.
+ */
+export function outcomeOf(state: { status: 'reading' | 'done' | 'error' }): Outcome {
+  return state.status === 'done' ? 'result' : state.status === 'error' ? 'error' : 'pending';
 }
 
-/** When the mascot starts its ending, given when the answer arrived (ms after the reading screen appeared). */
+/** When the mascot starts its ending, given when the answer arrived (ms after the shutter). */
 export function exitAt(arrivedMs: number): number {
   return Math.max(arrivedMs, MIN_SHOW_MS);
 }
@@ -47,24 +48,55 @@ export function revealDelay(arrivedMs: number, outcome: Exclude<Outcome, 'pendin
   return exitAt(arrivedMs) + SHEET_DELAY_MS[outcome] - arrivedMs;
 }
 
+const frameAt = (ms: number) => Math.max(0, Math.floor(ms / FRAME_MS));
+
+/** Search-sheet frame `ms` after the shutter while waiting: the intro once, then the walk forever. */
+export function searchFrameAt(ms: number): number {
+  const f = frameAt(ms);
+  return f < INTRO_FRAMES ? f : INTRO_FRAMES + ((f - INTRO_FRAMES) % LOOP_FRAMES);
+}
+
 /**
- * What to draw `ms` after the reading screen appeared. `exitMs` is when the ending starts (exitAt), or null
- * while still waiting. One layer normally, two during a dissolve (the outgoing one first).
+ * The same thing as ReadingMascot's Animated graph computes it on the UI thread, from two clocks started together:
+ * `intro` runs 0 → INTRO_FRAMES once, `walk` runs 0 → LOOP_FRAMES and repeats. The walk is shifted so it is on its
+ * first frame exactly when the intro ends. Kept here so the test can check the graph against searchFrameAt.
  */
-export function mascotLayers(ms: number, exitMs: number | null, outcome: Outcome): Layer[] {
-  if (exitMs === null || outcome === 'pending' || ms < exitMs) return [searching(ms)];
-  const u = ms - exitMs;
-  const a = Math.min(1, u / DISSOLVE_MS);
-  let to: Layer;
-  if (outcome === 'error') {
-    // Lower the glass: the intro backwards, from where he is (the top of the lift once he's in the loop).
-    const start = Math.min(INTRO_FRAMES - 1, frameAt(exitMs));
-    to = { clip: 'reverse', frame: Math.max(0, start - frameAt(u)), opacity: a };
-  } else {
-    to = { clip: 'outro', frame: Math.min(OUTRO_FRAMES - 1, frameAt(u)), opacity: a };
+export const WALK_SHIFT = LOOP_FRAMES - (INTRO_FRAMES % LOOP_FRAMES);
+export function searchIndex(intro: number, walk: number): number {
+  const done = intro >= INTRO_FRAMES ? 1 : 0;
+  const phase = (((walk + WALK_SHIFT) % LOOP_FRAMES) + LOOP_FRAMES) % LOOP_FRAMES;
+  return intro + done * (INTRO_FRAMES + phase - intro);
+}
+
+/** The intro frame the gentle exit lowers the glass from: where he is in the intro, or its top once he's walking. */
+export function lowerFrom(exitMs: number): number {
+  return Math.min(INTRO_FRAMES - 1, frameAt(exitMs));
+}
+
+/** A sprite sheet: `frames` cells of `cell` px in a `cols`-wide grid; `box` is where a cell sits in the 270 x 340 frame. */
+export type SpriteSheet = { frames: number; cols: number; cell: readonly [number, number]; box: readonly [number, number, number, number]; size: readonly [number, number] };
+/** Each cell has a 2 px transparent gutter, so neighbouring frames never bleed in when the sheet is scaled. */
+export const GUTTER = 2;
+export const FRAME_SIZE = [270, 340] as const;
+export const SEARCH_SHEET: SpriteSheet = { frames: INTRO_FRAMES + LOOP_FRAMES, cols: 7, cell: [222, 269], box: [43, 75, 261, 340], size: [1554, 1614] };
+export const AHA_SHEET: SpriteSheet = { frames: AHA_FRAMES, cols: 4, cell: [268, 331], box: [2, 1, 266, 328], size: [1072, 993] };
+
+/** Top-left of frame `i` in the sheet, in sheet px (negated, ready for a translate). */
+export function cellOffset(sheet: SpriteSheet, i: number) {
+  return { x: -((i % sheet.cols) * sheet.cell[0] + GUTTER), y: -(Math.floor(i / sheet.cols) * sheet.cell[1] + GUTTER) };
+}
+
+/** Holds each frame for its whole slot: an Animated.interpolate step table from a frame clock to a sheet offset. */
+const EDGE = 1e-6;
+export function stepTable(sheet: SpriteSheet, axis: 'x' | 'y', scale: number, frames = sheet.frames) {
+  const inputRange: number[] = [];
+  const outputRange: number[] = [];
+  for (let i = 0; i < frames; i++) {
+    const v = cellOffset(sheet, i)[axis] * scale;
+    inputRange.push(i, i + 1 - EDGE);
+    outputRange.push(v, v);
   }
-  if (a >= 1) return [{ ...to, opacity: 1 }];
-  return [{ ...searching(Math.min(ms, exitMs + DISSOLVE_MS)), opacity: 1 - a }, to];
+  return { inputRange, outputRange, extrapolate: 'clamp' as const };
 }
 
 /** Status line steps. The model reports no progress, so these name what happens and never say how far along. */
@@ -81,7 +113,7 @@ export function readingStatus(ms: number): string {
   return text;
 }
 
-/** When the status line next changes (ms after the reading screen appeared), or null after the last step. */
+/** When the status line next changes (ms after the shutter), or null after the last step. */
 export function nextStatusAt(ms: number): number | null {
   for (const [at] of READING_STEPS) if (at > ms) return at;
   return null;

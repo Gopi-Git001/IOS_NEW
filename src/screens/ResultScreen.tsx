@@ -2,24 +2,24 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, Easing, Image, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CharacterView, characterSize, type Mood, moodForVerdict } from '../components/Character';
+import { CharacterView, type Mood, moodForVerdict } from '../components/Character';
 import { CrystalBurst } from '../components/CrystalSwarm';
 import { Header, ProfileButton, Scrims, type Sheet } from '../components/Chrome';
 import { Glass } from '../components/Glass';
-import { ReadingMascot } from '../components/ReadingMascot';
+import { ReadingMascot, readingMascotHeight } from '../components/ReadingMascot';
 import { GlossaryCard, type Pick } from '../components/GlossaryCard';
 import { SmallMascot, useSmallMascotClearance } from '../components/SmallMascot';
 import { ResultSheet, VerdictContent } from '../components/VerdictPanel';
 import { colors, fonts, mint } from '../theme';
 import { MintSlab, useCrystalReducedMotion, useReducedMotionSetting } from '../components/CrystalVerdict';
-import { exitAt, nextStatusAt, readingStatus, SHEET_DELAY_MS } from '../lib/readingTimeline';
+import { exitAt, nextStatusAt, outcomeOf, readingStatus, SHEET_DELAY_MS } from '../lib/readingTimeline';
 import type { ScanResult } from '../types';
 
 const CUBE = 130;
-/** The reading mascot is a little taller than the old cube box: the clips include his raised arm for the Aha. */
-const READING_HEIGHT = 1.094;
 /** After the sheet starts to rise, the reading mascot stays until the sheet has covered him. */
 const MASCOT_LINGER_MS = 450;
+/** If the photo hasn't drawn by then, show the reading screen anyway (the camera closes under it). */
+const PHOTO_WAIT_MS = 1500;
 const PERCH = 22; // how far the cube's feet sink below the sheet's top edge
 
 export type ScanState =
@@ -28,7 +28,12 @@ export type ScanState =
   | { status: 'error'; message: string };
 
 type Props = {
-  photoUri: string;
+  /** null from the shutter tap until the camera hands over the photo: only the mascot shows, over the live camera. */
+  photoUri: string | null;
+  /** performance.now() at the shutter tap: the mascot and the status line count from here. */
+  startedAt: number;
+  /** The frozen photo has drawn, so the live camera under this screen can close. */
+  onPhotoShown?: () => void;
   state: ScanState;
   onScanAnother: () => void;
   onOpenSheet: (sheet: Sheet) => void;
@@ -38,13 +43,26 @@ type Props = {
 };
 
 /**
- * The captured photo frozen full screen. While reading, a light band sweeps it and the mascot searches the label
- * (ReadingMascot); when the answer comes he has his "Aha!" (or lowers the glass on an error), then the result sheet rises.
+ * Mounted at the shutter tap, so the mascot (ReadingMascot) starts searching at once, over the live camera while the
+ * photo is taken. Then the captured photo is frozen full screen and a light band sweeps it. When the answer comes he
+ * has his "Aha!" (a verdict) or lowers the glass (No verdict or any error), then the result sheet rises.
  */
-export function ResultScreen({ photoUri, state: incoming, onScanAnother, onOpenSheet, gentle, tagline }: Props) {
+export function ResultScreen({ photoUri, startedAt, onPhotoShown, state: incoming, onScanAnother, onOpenSheet, gentle, tagline }: Props) {
   const insets = useSafeAreaInsets();
   const reduced = useReducedMotionSetting();
-  const { state, ending, startedAt, mascotOn } = useReadingHandoff(incoming, reduced === true);
+  const { state, ending, mascotOn } = useReadingHandoff(incoming, reduced === true, startedAt);
+  const [photoShown, setPhotoShown] = useState(false);
+  const showPhoto = () => setPhotoShown(true);
+  const onShown = useRef(onPhotoShown);
+  onShown.current = onPhotoShown;
+  useEffect(() => {
+    if (photoShown) onShown.current?.();
+  }, [photoShown]);
+  useEffect(() => {
+    if (!photoUri) return;
+    const timer = setTimeout(() => setPhotoShown(true), PHOTO_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [photoUri]);
   const window = useWindowDimensions();
   const [headerBottom, setHeaderBottom] = useState(insets.top + 60);
   const [sheetHeight, setSheetHeight] = useState(0);
@@ -65,10 +83,14 @@ export function ResultScreen({ photoUri, state: incoming, onScanAnother, onOpenS
 
   return (
     <View style={styles.fill}>
-      <Image source={{ uri: photoUri }} style={StyleSheet.absoluteFill} resizeMode="cover" />
-      <LinearGradient pointerEvents="none" colors={[mint.paperClear, mint.photoFadeMid, mint.photoFadeEnd]} locations={[0, .3, 1]} style={StyleSheet.absoluteFill} />
-      <Scrims topHeight="22%" bottom="none" />
-      {reading && (
+      {photoUri && <Image source={{ uri: photoUri }} style={StyleSheet.absoluteFill} resizeMode="cover" fadeDuration={0} onLoad={showPhoto} onError={showPhoto} />}
+      {photoShown && (
+        <>
+          <LinearGradient pointerEvents="none" colors={[mint.paperClear, mint.photoFadeMid, mint.photoFadeEnd]} locations={[0, .3, 1]} style={StyleSheet.absoluteFill} />
+          <Scrims topHeight="22%" bottom="none" />
+        </>
+      )}
+      {reading && photoShown && (
         <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { opacity: fade }]}>
           <Shimmer height={window.height} />
         </Animated.View>
@@ -76,7 +98,7 @@ export function ResultScreen({ photoUri, state: incoming, onScanAnother, onOpenS
       {/* Only once a verdict is on screen: nothing is drawn while the label is being read, or for "No verdict". */}
       {state.status === 'done' && <CrystalBurst verdict={state.result.verdict} sheet={sheetRect} skip={state.listsPending} />}
 
-      <SafeAreaView style={styles.fill} edges={['top']} pointerEvents="box-none">
+      <SafeAreaView style={[styles.fill, !photoShown && styles.hidden]} edges={['top']} pointerEvents={photoShown ? 'box-none' : 'none'}>
         <View onLayout={(e) => setHeaderBottom(e.nativeEvent.layout.y + e.nativeEvent.layout.height)}>
           <Header
             tagline={tagline}
@@ -87,7 +109,7 @@ export function ResultScreen({ photoUri, state: incoming, onScanAnother, onOpenS
         </View>
       </SafeAreaView>
 
-      {reading && (
+      {reading && photoShown && (
         <Animated.View style={[styles.pillSlot, { opacity: fade }]} pointerEvents="none">
           <Glass style={[styles.pill, { maxWidth: window.width - 40 }]}>
             <ActivityIndicator size="small" color="#FFFFFF" />
@@ -97,7 +119,7 @@ export function ResultScreen({ photoUri, state: incoming, onScanAnother, onOpenS
       )}
       {mascotOn && (
         <ReadingMascot
-          height={characterSize(window.width) * READING_HEIGHT}
+          height={readingMascotHeight(window.width)}
           startedAt={startedAt}
           exitAt={ending?.at ?? null}
           outcome={ending?.outcome ?? 'pending'}
@@ -135,7 +157,7 @@ export function ResultScreen({ photoUri, state: incoming, onScanAnother, onOpenS
         </>
       )}
 
-      <SmallMascot still />
+      {photoShown && <SmallMascot still />}
       <GlossaryCard pick={pick} onClose={() => setPick(null)} />
     </View>
   );
@@ -191,8 +213,7 @@ type Ending = { at: number; outcome: 'result' | 'error' };
  * reached (or the glass is part way down on an error). Later updates (the lists arriving) pass straight through.
  * Reduce Motion: the answer shows at once, as before.
  */
-function useReadingHandoff(incoming: ScanState, reduced: boolean) {
-  const startedAt = useRef(performance.now()).current;
+function useReadingHandoff(incoming: ScanState, reduced: boolean, startedAt: number) {
   const [state, setState] = useState<ScanState>(incoming);
   const [ending, setEnding] = useState<Ending | null>(null);
   const [mascotOn, setMascotOn] = useState(incoming.status === 'reading');
@@ -211,7 +232,7 @@ function useReadingHandoff(incoming: ScanState, reduced: boolean) {
       return;
     }
     const now = performance.now();
-    const outcome = incoming.status === 'done' ? 'result' : 'error';
+    const outcome = outcomeOf(incoming) === 'result' ? 'result' : 'error';
     const end = endingRef.current ?? { at: startedAt + exitAt(now - startedAt), outcome };
     if (!endingRef.current) setEnding(end);
     const wait = reduced ? 0 : Math.max(0, end.at + SHEET_DELAY_MS[end.outcome] - now);
@@ -226,7 +247,7 @@ function useReadingHandoff(incoming: ScanState, reduced: boolean) {
     return () => clearTimeout(timer);
   }, [state.status, reduced]);
 
-  return { state, ending, startedAt, mascotOn };
+  return { state, ending, mascotOn };
 }
 
 /** 1 while `on`, then fades to 0 (the pill and the light band, as the mascot starts his ending). */
@@ -285,6 +306,8 @@ function Shimmer({ height }: { height: number }) {
 
 const styles = StyleSheet.create({
   fill: { flex: 1, backgroundColor: 'transparent' },
+  // The header stays laid out (the sheet's height limit needs it) but hidden until the photo shows.
+  hidden: { opacity: 0 },
   shimmer: { position: 'absolute', left: 0, right: 0, top: 0, height: 160 },
   pillSlot: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center', paddingBottom: 60 },
   // minHeight (was height): the long-wait line wraps onto a second line.
