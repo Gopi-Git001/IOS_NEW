@@ -20,12 +20,17 @@ export const AHA_FRAMES = 12;
 export const AHA_FRAME = 5;
 /** Search-sheet frame shown under Reduce Motion (the walk, glass at his eye). */
 export const STILL_FRAME = INTRO_FRAMES + 4;
-/** Cross-dissolve from wherever he is into the Aha (or the lowered glass). */
-export const DISSOLVE_MS = 2 * FRAME_MS;
+// The ending cuts straight to its first frame on a frame boundary, like the rest of the 12 fps animation. Step 16
+// cross-dissolved over two frames; on the phone that showed both poses at once, half see-through (Gopi's video,
+// 9.97-10.13 s).
 /** The reading screen never just flashes: a very fast answer still shows the mascot this long. */
 export const MIN_SHOW_MS = 600;
-/** After the ending starts: the sheet rises once the Aha pose is reached (a result) or the glass is part way down. */
-export const SHEET_DELAY_MS = { result: Math.round(AHA_FRAME * FRAME_MS), error: 500 } as const;
+/**
+ * After the ending starts: for a result the sheet rises once the whole Aha has played (the finger is up from AHA_FRAME,
+ * so the pose holds about 0.6 s; step 16 raised the sheet at AHA_FRAME and covered him after about 0.3 s). For an
+ * error it rises with the glass part way down.
+ */
+export const SHEET_DELAY_MS = { result: Math.round(AHA_FRAMES * FRAME_MS), error: 500 } as const;
 
 export type Outcome = 'pending' | 'result' | 'error';
 
@@ -58,14 +63,16 @@ export function searchFrameAt(ms: number): number {
 
 /**
  * The same thing as ReadingMascot's Animated graph computes it on the UI thread, from two clocks started together:
- * `intro` runs 0 → INTRO_FRAMES once, `walk` runs 0 → LOOP_FRAMES and repeats. The walk is shifted so it is on its
- * first frame exactly when the intro ends. Kept here so the test can check the graph against searchFrameAt.
+ * `intro` runs 0 → INTRO_FRAMES once, `walk` runs 0 → LOOP_FRAMES and repeats. Both are cut to whole frames first
+ * (frameIndex), so the result is always a whole frame. The walk is shifted so it is on its first frame exactly when
+ * the intro ends. Kept here so the test can check the graph against searchFrameAt.
  */
 export const WALK_SHIFT = LOOP_FRAMES - (INTRO_FRAMES % LOOP_FRAMES);
 export function searchIndex(intro: number, walk: number): number {
-  const done = intro >= INTRO_FRAMES ? 1 : 0;
-  const phase = (((walk + WALK_SHIFT) % LOOP_FRAMES) + LOOP_FRAMES) % LOOP_FRAMES;
-  return intro + done * (INTRO_FRAMES + phase - intro);
+  const i = frameIndex(intro);
+  const done = Math.min(1, Math.max(0, i - (INTRO_FRAMES - 1)));
+  const phase = (((frameIndex(walk) + WALK_SHIFT) % LOOP_FRAMES) + LOOP_FRAMES) % LOOP_FRAMES;
+  return i + done * (INTRO_FRAMES + phase - i);
 }
 
 /** The intro frame the gentle exit lowers the glass from: where he is in the intro, or its top once he's walking. */
@@ -86,16 +93,33 @@ export function cellOffset(sheet: SpriteSheet, i: number) {
   return { x: -((i % sheet.cols) * sheet.cell[0] + GUTTER), y: -(Math.floor(i / sheet.cols) * sheet.cell[1] + GUTTER) };
 }
 
-/** Holds each frame for its whole slot: an Animated.interpolate step table from a frame clock to a sheet offset. */
-const EDGE = 1e-6;
-export function stepTable(sheet: SpriteSheet, axis: 'x' | 'y', scale: number, frames = sheet.frames) {
+/**
+ * The whole-frame index of a frame clock: x - (x mod 1), which is what ReadingMascot builds from Animated.modulo on the
+ * UI thread (Android computes the modulo as ((x % 1) + 1) % 1, as here). Whole to within float rounding (1e-15), so
+ * the sheet lookup below never lands part way between two cells.
+ */
+export function frameIndex(x: number): number {
+  return x - (((x % 1) + 1) % 1);
+}
+
+/**
+ * Animated.interpolate table from a whole-frame index (see frameIndex) to a sheet offset, one point per frame, each
+ * offset rounded with `snap` (PixelRatio.roundToNearestPixel on device) so cell edges sit on whole device pixels.
+ *
+ * Step 16 used a step table with 1e-6-wide ramps between frames on the raw clock. On Android the native driver plays a
+ * timing as precomputed 60 fps samples, and every 5th sample of the gentle exit (from 12 - 1e-6 down to 0) fell inside
+ * a ramp: the sheet stood 7-49% of the way to the next cell and two half-mascots showed (Gopi's video, 10.45-10.53 s).
+ * Whole-frame indexes on integer points can't do that: at a breakpoint, interpolate returns that breakpoint's value.
+ */
+export function cellTable(sheet: SpriteSheet, axis: 'x' | 'y', scale: number, frames = sheet.frames, snap: (v: number) => number = (v) => v) {
   const inputRange: number[] = [];
   const outputRange: number[] = [];
   for (let i = 0; i < frames; i++) {
-    const v = cellOffset(sheet, i)[axis] * scale;
-    inputRange.push(i, i + 1 - EDGE);
-    outputRange.push(v, v);
+    inputRange.push(i);
+    outputRange.push(snap(cellOffset(sheet, i)[axis] * scale));
   }
+  // A one-frame table still needs two points.
+  if (frames === 1) { inputRange.push(1); outputRange.push(outputRange[0]); }
   return { inputRange, outputRange, extrapolate: 'clamp' as const };
 }
 

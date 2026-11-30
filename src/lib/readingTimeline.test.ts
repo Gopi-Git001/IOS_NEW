@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import {
   AHA_FRAME, AHA_FRAMES, AHA_SHEET, cellOffset, exitAt, FRAME_MS, GUTTER, INTRO_FRAMES, LOOP_FRAMES, lowerFrom, MIN_SHOW_MS,
   nextStatusAt, outcomeOf, READING_FPS, readingStatus, revealDelay, SEARCH_SHEET, searchFrameAt, searchIndex, SHEET_DELAY_MS,
-  STILL_FRAME, stepTable,
+  STILL_FRAME, cellTable, frameIndex, WALK_SHIFT,
 } from './readingTimeline';
 import { combine } from './combine';
 
@@ -31,32 +31,78 @@ test('the two-clock Animated graph shows the same frame as the timeline, every 5
     const t = ms / FRAME_MS;
     const intro = Math.min(INTRO_FRAMES, t); // Animated.timing 0 → 12, once
     const walk = t % LOOP_FRAMES; // Animated.loop(timing 0 → 30)
-    assert.equal(Math.floor(searchIndex(intro, walk) + 1e-9), searchFrameAt(ms), `at ${ms} ms`);
+    assert.ok(Math.abs(searchIndex(intro, walk) - searchFrameAt(ms)) < 1e-9, `at ${ms} ms`);
   }
 });
 
-test('step tables hold each frame for its whole slot and land on the right cell', () => {
-  const scale = 1.5;
-  const x = stepTable(SEARCH_SHEET, 'x', scale);
-  const y = stepTable(SEARCH_SHEET, 'y', scale);
-  assert.equal(x.inputRange.length, SEARCH_SHEET.frames * 2);
-  for (let i = 1; i < x.inputRange.length; i++) assert.ok(x.inputRange[i] > x.inputRange[i - 1], 'strictly increasing');
+test('whole-frame index: floor, to within float rounding (never part way to the next frame)', () => {
+  for (const x of [0, 0.2, 0.9999999, 1, 2.9999999999999996, 3.0000000000000004, 10.999999083, 11.999999, 29.8, 41]) {
+    assert.ok(Math.abs(frameIndex(x) - Math.floor(x)) < 1e-12, `${x}`);
+  }
+});
+
+/** What Animated.interpolate returns (linear between points, clamped), as the native driver computes it. */
+function interpolate(t: { inputRange: number[]; outputRange: number[] }, v: number) {
+  const r = t.inputRange;
+  const o = t.outputRange;
+  if (v <= r[0]) return o[0];
+  if (v >= r[r.length - 1]) return o[o.length - 1];
+  let i = 1;
+  while (r[i] < v) i++;
+  return o[i - 1] + ((v - r[i - 1]) / (r[i] - r[i - 1])) * (o[i] - o[i - 1]);
+}
+
+/** Android's native timing: precomputed 60 fps samples, value = from + frames[k] * (to - from) (FrameBasedAnimationDriver). */
+function androidSamples(from: number, to: number, durationMs: number) {
+  const n = Math.round(durationMs / (1000 / 60));
+  return Array.from({ length: n + 1 }, (_, k) => from + (k / n) * (to - from));
+}
+
+test('cell tables land exactly on a cell, snapped to device pixels', () => {
+  const ratio = 2.75; // Gopi's phone class: 1080 px wide at 392.7 dp
+  const snap = (v: number) => Math.round(v * ratio) / ratio;
+  const scale = 0.6187;
+  const x = cellTable(SEARCH_SHEET, 'x', scale, SEARCH_SHEET.frames, snap);
+  const y = cellTable(SEARCH_SHEET, 'y', scale, SEARCH_SHEET.frames, snap);
+  assert.equal(x.inputRange.length, SEARCH_SHEET.frames);
   for (let f = 0; f < SEARCH_SHEET.frames; f++) {
-    const at = (v: number) => {
-      // What Animated.interpolate returns for a frame clock value v (linear between points, clamped).
-      const k = x.inputRange.findIndex((r, i) => i > 0 && r >= v);
-      const i = Math.max(1, k === -1 ? x.inputRange.length - 1 : k);
-      const lerp = (out: number[]) => out[i - 1] + ((v - x.inputRange[i - 1]) / (x.inputRange[i] - x.inputRange[i - 1])) * (out[i] - out[i - 1]);
-      return { x: lerp(x.outputRange), y: lerp(y.outputRange) };
-    };
     const cell = cellOffset(SEARCH_SHEET, f);
-    for (const v of [f, f + 0.5, f + 0.999]) {
-      assert.ok(Math.abs(at(v).x - cell.x * scale) < 1e-3, `x of frame ${f} at ${v}`);
-      assert.ok(Math.abs(at(v).y - cell.y * scale) < 1e-3, `y of frame ${f} at ${v}`);
-    }
+    assert.ok(Math.abs(interpolate(x, frameIndex(f + 0.999)) - snap(cell.x * scale)) < 1e-9, `x of frame ${f}`);
+    assert.ok(Math.abs(interpolate(y, frameIndex(f + 0.5)) - snap(cell.y * scale)) < 1e-9, `y of frame ${f}`);
+    const px = interpolate(x, f) * ratio;
+    assert.ok(Math.abs(px - Math.round(px)) < 1e-6, 'whole device pixels');
   }
   assert.deepEqual(cellOffset(SEARCH_SHEET, 0), { x: -GUTTER, y: -GUTTER });
   assert.deepEqual(cellOffset(SEARCH_SHEET, 8), { x: -(SEARCH_SHEET.cell[0] + GUTTER), y: -(SEARCH_SHEET.cell[1] + GUTTER) });
+});
+
+test('Android native driver samples never put the sheet between two cells (step 16 split-mascot bug)', () => {
+  const scale = 0.6187;
+  const cellsAt = (sheet: typeof SEARCH_SHEET, frames: number, v: number) => {
+    const ox = interpolate(cellTable(sheet, 'x', scale, frames), frameIndex(v));
+    const oy = interpolate(cellTable(sheet, 'y', scale, frames), frameIndex(v));
+    return Array.from({ length: frames }, (_, i) => cellOffset(sheet, i)).findIndex((c) => Math.abs(c.x * scale - ox) < 1e-9 && Math.abs(c.y * scale - oy) < 1e-9);
+  };
+  // Gentle exit from every intro frame, as ReadingMascot starts it (from + 1 - 1e-6 down to 0).
+  for (let from = 0; from < INTRO_FRAMES; from++) {
+    const samples = androidSamples(from + 1 - 1e-6, 0, (from + 1) * FRAME_MS);
+    let last = from;
+    for (const v of samples) {
+      const cell = cellsAt(SEARCH_SHEET, INTRO_FRAMES, v);
+      assert.ok(cell >= 0, `exit from ${from}: value ${v} must be on a cell`);
+      assert.ok(cell <= last && last - cell <= 1, 'steps down one frame at a time');
+      last = cell;
+    }
+    assert.equal(last, 0);
+  }
+  // Intro, walk (with its shift) and the Aha: every sample on a cell.
+  for (const v of androidSamples(0, INTRO_FRAMES, INTRO_FRAMES * FRAME_MS)) assert.ok(cellsAt(SEARCH_SHEET, SEARCH_SHEET.frames, v) >= 0);
+  for (const w of androidSamples(0, LOOP_FRAMES, LOOP_FRAMES * FRAME_MS)) {
+    const i = searchIndex(INTRO_FRAMES, w);
+    assert.ok(Number.isInteger(i) && i >= INTRO_FRAMES && i < SEARCH_SHEET.frames);
+    assert.equal(i, INTRO_FRAMES + ((Math.floor(w) + WALK_SHIFT) % LOOP_FRAMES));
+  }
+  for (const v of androidSamples(0, AHA_FRAMES, AHA_FRAMES * FRAME_MS)) assert.ok(cellsAt(AHA_SHEET, AHA_FRAMES, v) >= 0);
 });
 
 test('the sheets fit their grids and stay within a phone GPU texture limit', () => {
@@ -94,8 +140,9 @@ test('every way a scan can end maps to the right ending', () => {
   }
 });
 
-test('result: the sheet rises once the Aha pose is reached', () => {
-  assert.equal(SHEET_DELAY_MS.result, Math.round(AHA_FRAME * FRAME_MS));
+test('result: the sheet rises after the whole Aha, with the pose held', () => {
+  assert.equal(SHEET_DELAY_MS.result, Math.round(AHA_FRAMES * FRAME_MS));
+  assert.ok(SHEET_DELAY_MS.result - AHA_FRAME * FRAME_MS >= 500, 'the Aha pose holds at least half a second before the sheet');
   assert.equal(revealDelay(5000, 'result'), SHEET_DELAY_MS.result);
   assert.equal(revealDelay(14_000, 'result'), SHEET_DELAY_MS.result);
 });

@@ -32,6 +32,9 @@ export function LabelCamera({ torch, box, active, onReadyChange, onTorchSupport,
       ref={camera}
       style={StyleSheet.absoluteFill}
       facing="back"
+      // No white shutter flash: expo-camera paints the whole window white for a moment on Android, over the reading
+      // mascot that is already on screen (Gopi's video, 8.10-8.15 s). The mascot is the feedback now.
+      animateShutter={false}
       enableTorch={torch}
       onCameraReady={() => {
         onReadyChange(true);

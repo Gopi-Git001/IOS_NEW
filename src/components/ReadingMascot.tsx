@@ -4,10 +4,10 @@
 // of time by ReadingMascotPreload (mounted at app start), so he shows on the first frame after the shutter.
 // Decoration only: hidden from screen readers, never takes a tap; Reduce Motion shows one still frame.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, Animated, Easing, Image, Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { AccessibilityInfo, Animated, Easing, Image, PixelRatio, Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
 import {
-  AHA_FRAMES, AHA_SHEET, DISSOLVE_MS, FRAME_MS, FRAME_SIZE, INTRO_FRAMES, LOOP_FRAMES, lowerFrom, type Outcome, SEARCH_SHEET,
-  type SpriteSheet, STILL_FRAME, stepTable, WALK_SHIFT, cellOffset,
+  AHA_FRAMES, AHA_SHEET, cellOffset, cellTable, FRAME_MS, FRAME_SIZE, INTRO_FRAMES, LOOP_FRAMES, lowerFrom, type Outcome,
+  SEARCH_SHEET, type SpriteSheet, STILL_FRAME, WALK_SHIFT,
 } from '../lib/readingTimeline';
 import { mint } from '../theme';
 import { characterSize } from './Character';
@@ -15,7 +15,9 @@ import { characterSize } from './Character';
 const SEARCH = require('../../assets/reading/reading-search.webp');
 const AHA = require('../../assets/reading/reading-aha.webp');
 const useNativeDriver = Platform.OS !== 'web';
+// The gentle exit starts just under the next whole frame, so its first whole frame is `from`.
 const EDGE = 1e-6;
+const snap = (v: number) => PixelRatio.roundToNearestPixel(v);
 
 /** Same size on every screen as the old cube box, a little taller for his raised arm in the Aha. */
 export const readingMascotHeight = (screenWidth: number) => characterSize(screenWidth) * 1.094;
@@ -58,7 +60,7 @@ export function ReadingMascot({ height, startedAt, exitAt, outcome, bottom, left
     walk: new Animated.Value(0),
     aha: new Animated.Value(0),
     lower: new Animated.Value(0),
-    // 0 → 1 as the ending dissolves in; the search layer fades out by the same amount.
+    // 0, then 1 the moment the ending starts (a cut, never a dissolve); the search layer hides by the same amount.
     showAha: new Animated.Value(0),
     showLower: new Animated.Value(0),
   }));
@@ -84,13 +86,14 @@ export function ReadingMascot({ height, startedAt, exitAt, outcome, bottom, left
     let anim: Animated.CompositeAnimation | null = null;
     const timer = setTimeout(() => {
       ending.current = outcome;
-      const fadeIn = (v: Animated.Value) => Animated.timing(v, { toValue: 1, duration: DISSOLVE_MS, easing: Easing.linear, useNativeDriver });
+      // A zero-length timing, so the cut is applied on the UI thread in the same frame the ending's clock starts.
+      const cut = (v: Animated.Value) => Animated.timing(v, { toValue: 1, duration: 0, useNativeDriver });
       if (outcome === 'result') {
-        anim = Animated.parallel([fadeIn(clock.showAha), Animated.timing(clock.aha, { toValue: AHA_FRAMES, duration: AHA_FRAMES * FRAME_MS, easing: Easing.linear, useNativeDriver })]);
+        anim = Animated.parallel([cut(clock.showAha), Animated.timing(clock.aha, { toValue: AHA_FRAMES, duration: AHA_FRAMES * FRAME_MS, easing: Easing.linear, useNativeDriver })]);
       } else {
         const from = lowerFrom(exitAt - startedAt);
         clock.lower.setValue(from + 1 - EDGE);
-        anim = Animated.parallel([fadeIn(clock.showLower), Animated.timing(clock.lower, { toValue: 0, duration: (from + 1) * FRAME_MS, easing: Easing.linear, useNativeDriver })]);
+        anim = Animated.parallel([cut(clock.showLower), Animated.timing(clock.lower, { toValue: 0, duration: (from + 1) * FRAME_MS, easing: Easing.linear, useNativeDriver })]);
       }
       anim.start();
     }, wait);
@@ -101,10 +104,12 @@ export function ReadingMascot({ height, startedAt, exitAt, outcome, bottom, left
   }, [clock, reduced, outcome, exitAt, startedAt]);
 
   const layers = useMemo(() => {
-    // Search-sheet frame: the intro clock, then (once it reaches the end) the shifted walk.
-    const done = clock.intro.interpolate({ inputRange: [INTRO_FRAMES - EDGE, INTRO_FRAMES], outputRange: [0, 1], extrapolate: 'clamp' });
-    const phase = Animated.modulo(Animated.add(clock.walk, WALK_SHIFT), LOOP_FRAMES);
-    const search = Animated.add(clock.intro, Animated.multiply(done, Animated.subtract(Animated.add(phase, INTRO_FRAMES), clock.intro)));
+    // Search-sheet frame (searchIndex in readingTimeline): the intro, then (once it reaches the end) the shifted walk,
+    // all in whole frames.
+    const intro = whole(clock.intro);
+    const done = intro.interpolate({ inputRange: [INTRO_FRAMES - 1, INTRO_FRAMES], outputRange: [0, 1], extrapolate: 'clamp' });
+    const phase = Animated.modulo(Animated.add(whole(clock.walk), WALK_SHIFT), LOOP_FRAMES);
+    const search = Animated.add(intro, Animated.multiply(done, Animated.subtract(Animated.add(phase, INTRO_FRAMES), intro)));
     const searchOpacity = Animated.subtract(1, Animated.add(clock.showAha, clock.showLower));
     return { search, searchOpacity };
   }, [clock]);
@@ -126,15 +131,23 @@ export function ReadingMascot({ height, startedAt, exitAt, outcome, bottom, left
   );
 }
 
+/** frameIndex (readingTimeline) as an Animated node: x - (x mod 1), a whole frame. */
+function whole(x: Animated.Value | Animated.AnimatedInterpolation<number>) {
+  return Animated.subtract(x, Animated.modulo(x, 1)) as unknown as Animated.Value;
+}
+
 type Clock = Animated.Value | Animated.AnimatedAddition;
 type LayerProps = { sheet: SpriteSheet; source: number; scale: number; opacity: Clock | Animated.AnimatedSubtraction; frame: Clock; frames?: number };
 
-/** A window onto one cell of a sprite sheet; the sheet slides behind it in whole-cell steps. */
+/**
+ * A window onto one cell of a sprite sheet; the sheet jumps behind it in whole cells. The clock is cut to whole frames
+ * and looked up at integer points, so the sheet only ever stands exactly on a cell, snapped to device pixels.
+ */
 function Layer({ sheet, source, scale, frame, opacity, frames }: LayerProps) {
   const [x, y] = useMemo(() => {
     // AnimatedAddition and Animated.Value interpolate the same way; their typings just differ.
-    const f = frame as Animated.Value;
-    return [f.interpolate(stepTable(sheet, 'x', scale, frames)), f.interpolate(stepTable(sheet, 'y', scale, frames))];
+    const f = whole(frame as Animated.Value);
+    return [f.interpolate(cellTable(sheet, 'x', scale, frames, snap)), f.interpolate(cellTable(sheet, 'y', scale, frames, snap))];
   }, [frame, sheet, scale, frames]);
   return (
     <Animated.View style={[styles.window, windowStyle(sheet, scale), { opacity }]}>
@@ -147,12 +160,17 @@ function Still({ sheet, source, scale, frame }: { sheet: SpriteSheet; source: nu
   const { x, y } = cellOffset(sheet, frame);
   return (
     <View style={[styles.window, windowStyle(sheet, scale)]}>
-      <Image source={source} resizeMethod="scale" fadeDuration={0} style={[sheetStyle(sheet, scale), { transform: [{ translateX: x * scale }, { translateY: y * scale }] }]} />
+      <Image source={source} resizeMethod="scale" fadeDuration={0} style={[sheetStyle(sheet, scale), { transform: [{ translateX: snap(x * scale) }, { translateY: snap(y * scale) }] }]} />
     </View>
   );
 }
 
-const windowStyle = ({ box }: SpriteSheet, s: number) => ({ left: box[0] * s, top: box[1] * s, width: (box[2] - box[0]) * s, height: (box[3] - box[1]) * s });
+// Window edges on whole device pixels too, so its clip never shaves or shows a sliver of a neighbouring cell.
+const windowStyle = ({ box }: SpriteSheet, s: number) => {
+  const left = snap(box[0] * s);
+  const top = snap(box[1] * s);
+  return { left, top, width: snap(box[2] * s) - left, height: snap(box[3] * s) - top };
+};
 const sheetStyle = ({ size }: SpriteSheet, s: number) => ({ width: size[0] * s, height: size[1] * s });
 
 /**

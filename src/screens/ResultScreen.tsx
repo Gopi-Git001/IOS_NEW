@@ -83,7 +83,9 @@ export function ResultScreen({ photoUri, startedAt, onPhotoShown, state: incomin
 
   return (
     <View style={styles.fill}>
-      {photoUri && <Image source={{ uri: photoUri }} style={StyleSheet.absoluteFill} resizeMode="cover" fadeDuration={0} onLoad={showPhoto} onError={showPhoto} />}
+      {/* Invisible until it has drawn, then shown in the same frame as its gradient (Gopi's video showed the bare photo
+          for two frames first, 8.57-8.59 s). */}
+      {photoUri && <Image source={{ uri: photoUri }} style={[StyleSheet.absoluteFill, !photoShown && styles.hidden]} resizeMode="cover" fadeDuration={0} onLoad={showPhoto} onError={showPhoto} />}
       {photoShown && (
         <>
           <LinearGradient pointerEvents="none" colors={[mint.paperClear, mint.photoFadeMid, mint.photoFadeEnd]} locations={[0, .3, 1]} style={StyleSheet.absoluteFill} />
@@ -209,8 +211,8 @@ type Ending = { at: number; outcome: 'result' | 'error' };
 
 /**
  * Holds the reading screen a moment after the answer arrives, so the mascot can react before the sheet rises:
- * `ending` is when he starts (never before 0.6 s on screen), and `state` turns to the answer once the Aha pose is
- * reached (or the glass is part way down on an error). Later updates (the lists arriving) pass straight through.
+ * `ending` is when he starts (never before 0.6 s on screen), and `state` turns to the answer once the Aha has played
+ * (or the glass is part way down on an error). Later updates (the lists arriving) pass straight through.
  * Reduce Motion: the answer shows at once, as before.
  */
 function useReadingHandoff(incoming: ScanState, reduced: boolean, startedAt: number) {
@@ -311,8 +313,10 @@ const styles = StyleSheet.create({
   shimmer: { position: 'absolute', left: 0, right: 0, top: 0, height: 160 },
   pillSlot: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center', paddingBottom: 60 },
   // minHeight (was height): the long-wait line wraps onto a second line.
-  pill: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 22, paddingVertical: 15, minHeight: 54, borderRadius: 27 },
-  pillText: { flexShrink: 1, fontFamily: fonts.serifMedium, fontSize: 19, lineHeight: 24, color: colors.text },
+  // A margin, not `gap`: on Android the text was measured without the gap and then laid out 12 pt narrower, so
+  // "Reading the label" wrapped and its second line was clipped to "Reading the" (Gopi's video, 8.68-9.83 s).
+  pill: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 22, paddingVertical: 15, minHeight: 54, borderRadius: 27 },
+  pillText: { flexShrink: 1, marginLeft: 12, fontFamily: fonts.serifMedium, fontSize: 19, lineHeight: 24, color: colors.text },
   errorTitle: { flexShrink: 1, fontFamily: fonts.black, fontSize: 42, lineHeight: 48, color: mint.ink, letterSpacing: -1.5 },
   errorHero: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
   errorRule: { height: 1, backgroundColor: mint.ink, marginTop: 16, marginBottom: 10 },

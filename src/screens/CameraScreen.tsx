@@ -157,7 +157,9 @@ export function CameraScreen({ active, onShutter, onCapture, onCaptureFailed, on
           }
         />
 
-        <View style={styles.middle} pointerEvents="none">
+        {/* While the photo is taken the reading mascot is already on screen: the frame, hint and footer step aside so
+            he doesn't stand on them (Gopi's video, 7.82-8.57 s). */}
+        <View style={[styles.middle, busy && styles.hidden]} pointerEvents="none">
           {/* Website Mint scan frame: four white corner brackets, with a mint section pill naming it above. */}
           <View ref={frame} onLayout={measureBox} style={styles.frame}>
             <View style={styles.frameLabel}>
@@ -182,7 +184,9 @@ export function CameraScreen({ active, onShutter, onCapture, onCaptureFailed, on
             </Pressable>
           </View>}
           <Shutter onPress={shoot} disabled={!(ready || testPhotoEnabled) || busy} busy={busy} />
-          <Footer ink />
+          <View style={busy && styles.hidden}>
+            <Footer ink />
+          </View>
         </View>
       </SafeAreaView>
       {/* A still frame, so nothing animates over the live camera. */}
@@ -213,6 +217,7 @@ function Shutter({ onPress, disabled, busy }: { onPress: () => void; disabled: b
 }
 
 const styles = StyleSheet.create({
+  hidden: { opacity: 0 },
   fill: { flex: 1, backgroundColor: colors.background },
   // Sits on top of the live camera, so it must stay see-through.
   overlay: { flex: 1 },
